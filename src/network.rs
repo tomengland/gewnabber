@@ -7,24 +7,41 @@ use tokio_xmpp::{
     connect::DnsConfig,
     jid::{BareJid, FullJid, Jid},
     parsers::{
+        disco::{DiscoItemsQuery, DiscoItemsResult},
         iq::Iq,
         message::{Message, MessageType},
-        muc::Muc,
+        muc::{Muc, MucUser},
         presence::{Presence, Type},
     },
 };
 
 pub enum Command {
     Join(FullJid),
+    Roster(BareJid, String),
     Leave(FullJid),
-    Send(BareJid, bool, String),
+    Send(Jid, bool, String),
+}
+
+#[derive(PartialEq, Eq)]
+pub enum LineSource {
+    Direct,
+    Private,
+    Room,
+    LiveOccupant,
 }
 
 pub enum Update {
     Online,
     End(String),
-    Membership(BareJid, bool),
-    Line(BareJid, bool, String, String),
+    Presence {
+        room: BareJid,
+        nick: Option<String>,
+        present: bool,
+        own: bool,
+    },
+    Line(Jid, LineSource, String, String),
+    Topic(BareJid, String),
+    Roster(BareJid, String, Vec<String>),
     Notice(String),
 }
 
@@ -97,12 +114,15 @@ async fn run(
             cmd = rx.recv() => match cmd {
                 None => { let _ = tokio::time::timeout(Duration::from_secs(2), client.send_end()).await; return Ok(()); }
                 Some(Command::Join(full)) => transmit(&mut client, Presence::available().with_to(full).with_payload(Muc::new()).into()).await?,
+                Some(Command::Roster(room, id)) => transmit(&mut client, Iq::from_get(id, DiscoItemsQuery { node: None, rsm: None }).with_to(room.into()).into()).await?,
                 Some(Command::Leave(full)) => transmit(&mut client, Presence::unavailable().with_to(full).into()).await?,
                 Some(Command::Send(dest, room, body)) => {
-                    let to = Jid::from(dest.clone());
-                    let msg = if room { Message::groupchat(to) } else { Message::chat(to) };
+                    let private = !room && dest.resource().is_some();
+                    let msg = if room { Message::groupchat(dest.clone()) } else if private {
+                        Message::chat(dest.clone()).with_payload(MucUser::new())
+                    } else { Message::chat(dest.clone()) };
                     transmit(&mut client, msg.with_body(String::new().into(), body.clone()).into()).await?;
-                    if !room { feed.post(Update::Line(dest, false, "You".into(), body)).await; }
+                    if !room { feed.post(Update::Line(dest, if private { LineSource::Private } else { LineSource::Direct }, "You".into(), body)).await; }
                 }
             },
             event = client.next() => match event {
@@ -117,6 +137,13 @@ async fn run(
                     transmit(&mut client, Iq::Result { to: from, from: None, id, payload: None }.into()).await?;
                 }
                 Some(Event::Stanza(stanza)) => {
+                    if let Stanza::Message(m) = &stanza
+                        && m.type_ == MessageType::Groupchat
+                        && let Some(from) = &m.from
+                        && let Some((_, subject)) = m.get_best_subject(vec!["en"])
+                    {
+                        feed.post(Update::Topic(from.to_bare(), subject.chars().take(4096).collect())).await;
+                    }
                     if let Some(update) = interpret(stanza) { feed.post(update).await; }
                 }
             }
@@ -126,14 +153,40 @@ async fn run(
 
 fn interpret(stanza: Stanza) -> Option<Update> {
     match stanza {
+        Stanza::Iq(Iq::Result {
+            from: Some(from),
+            id,
+            payload: Some(payload),
+            ..
+        }) if id.starts_with("occupants-") && from.resource().is_none() => {
+            let items = DiscoItemsResult::try_from(payload).ok()?;
+            let room = from.to_bare();
+            let nicks = items
+                .items
+                .into_iter()
+                .filter(|item| item.jid.to_bare() == room)
+                .filter_map(|item| item.jid.resource().map(|nick| nick.to_string()))
+                .collect();
+            Some(Update::Roster(room, id, nicks))
+        }
+        Stanza::Iq(Iq::Error {
+            from: Some(from),
+            id,
+            ..
+        }) if id.starts_with("occupants-") => Some(Update::Roster(from.to_bare(), id, Vec::new())),
         Stanza::Message(m) => {
             let from = m.from.as_ref()?;
             if m.type_ == MessageType::Error {
                 return Some(Update::Notice(format!("Message rejected by {from}.")));
             }
             let room = m.type_ == MessageType::Groupchat;
+            let private = !room
+                && from.resource().is_some()
+                && m.payloads
+                    .iter()
+                    .any(|p| p.is("x", "http://jabber.org/protocol/muc#user"));
             let (_, body) = m.get_best_body(vec!["en"])?;
-            let sender = if room {
+            let sender = if room || private {
                 from.resource().map(|n| n.as_str()).unwrap_or("Room")
             } else {
                 from.node()
@@ -141,8 +194,25 @@ fn interpret(stanza: Stanza) -> Option<Update> {
                     .unwrap_or(from.domain().as_str())
             };
             Some(Update::Line(
-                from.to_bare(),
-                room,
+                if room {
+                    from.to_bare().into()
+                } else {
+                    from.clone()
+                },
+                if private {
+                    LineSource::Private
+                } else if !room {
+                    LineSource::Direct
+                } else if from.resource().is_some()
+                    && !m
+                        .payloads
+                        .iter()
+                        .any(|el| el.is("delay", "urn:xmpp:delay") || el.is("x", "jabber:x:delay"))
+                {
+                    LineSource::LiveOccupant
+                } else {
+                    LineSource::Room
+                },
                 sender.into(),
                 body.chars().take(4096).collect(),
             ))
@@ -154,11 +224,15 @@ fn interpret(stanza: Stanza) -> Option<Update> {
                     && x.children()
                         .any(|s| s.name() == "status" && s.attr("code") == Some("110"))
             });
-            if p.type_ == Type::Error || own {
-                Some(Update::Membership(from.to_bare(), p.type_ == Type::None))
-            } else {
-                None
+            if !matches!(p.type_, Type::None | Type::Unavailable | Type::Error) {
+                return None;
             }
+            Some(Update::Presence {
+                room: from.to_bare(),
+                nick: from.resource().map(|n| n.as_str().to_owned()),
+                present: p.type_ == Type::None,
+                own: own || p.type_ == Type::Error,
+            })
         }
         _ => None,
     }
@@ -172,11 +246,17 @@ mod tests {
     fn only_self_presence_confirms_room_membership() {
         let occupant: FullJid = "fleet@conference.example.org/Pilot".parse().unwrap();
         let p = Presence::available().with_from(occupant);
-        assert!(interpret(p.clone().into()).is_none());
+        assert!(
+            matches!(interpret(p.clone().into()), Some(Update::Presence { nick: Some(nick), own: false, present: true, .. }) if nick == "Pilot")
+        );
         let p = p.with_payload(MucUser::new().with_statuses(vec![Status::SelfPresence]));
         assert!(matches!(
             interpret(p.into()),
-            Some(Update::Membership(_, true))
+            Some(Update::Presence {
+                own: true,
+                present: true,
+                ..
+            })
         ));
     }
 }

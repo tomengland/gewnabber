@@ -1,6 +1,6 @@
 [package]
 name = "gewnabber"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "A room-first desktop Jabber client for Goonfleet"
@@ -10,6 +10,10 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 tokio-xmpp = { version = "6", default-features = false, features = ["starttls", "ring", "rustls-native-certs"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 futures-util = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 strip = true

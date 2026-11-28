@@ -1039,12 +1039,14 @@ dependencies = [
 
 [[package]]
 name = "gewnabber"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "futures-util",
+ "raw-window-handle",
  "tokio",
  "tokio-xmpp",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

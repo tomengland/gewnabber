@@ -1,30 +1,54 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod network;
+#[cfg(windows)]
+mod tray;
 use eframe::egui::{self, Color32, RichText, Ui};
-use network::{Command, Session, Update};
+use network::{Command, LineSource, Session, Update};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio_xmpp::jid::BareJid;
+use tokio_xmpp::jid::{BareJid, Jid};
 
-const GOLD: Color32 = Color32::from_rgb(246, 187, 78);
-const MUTED: Color32 = Color32::from_rgb(157, 169, 181);
-const RAIL: Color32 = Color32::from_rgb(22, 29, 36);
+const ACCENT: Color32 = Color32::from_rgb(32, 83, 178);
+const MUTED: Color32 = Color32::from_rgb(86, 99, 118);
+const RAIL: Color32 = Color32::from_rgb(242, 245, 249);
+const INK: Color32 = Color32::from_rgb(29, 38, 53);
 const LIMIT: usize = 32;
 
 struct Chat {
-    jid: BareJid,
+    jid: Jid,
     room: bool,
     ready: bool,
+    nicks: BTreeSet<String>,
+    topic: String,
+    pending_roster: Option<(String, BTreeSet<String>)>,
     draft: String,
     unread: usize,
-    lines: VecDeque<(String, String, String)>,
+    lines: VecDeque<(String, Option<String>, String)>,
 }
 impl Chat {
+    fn append(&mut self, sender: Option<String>, text: String) {
+        if self.lines.len() == 200 {
+            self.lines.pop_front();
+        }
+        let mins = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / 60;
+        self.lines.push_back((
+            format!("{:02}:{:02}", mins / 60 % 24, mins % 60),
+            sender,
+            text,
+        ));
+    }
     fn label(&self) -> String {
+        if let Some(nick) = self.jid.resource() {
+            return format!("@{nick}");
+        }
         format!(
-            "{} {}",
+            "{}{}",
             if self.room { "#" } else { "@" },
             self.jid
                 .node()
@@ -46,6 +70,11 @@ struct App {
     selected: Option<usize>,
     dest: String,
     dm: bool,
+    channels_hidden: bool,
+    nicks_hidden: bool,
+    settings_open: bool,
+    show_activity: bool,
+    roster_serial: u64,
 }
 
 fn address(input: &str, domain: &str) -> Option<BareJid> {
@@ -64,20 +93,109 @@ fn address(input: &str, domain: &str) -> Option<BareJid> {
     Some(jid)
 }
 
+fn nick_color(ui: &Ui, nick: &str) -> Color32 {
+    const COLORS: [Color32; 5] = [
+        ACCENT,
+        Color32::from_rgb(14, 107, 98),
+        Color32::from_rgb(146, 72, 25),
+        Color32::from_rgb(113, 65, 155),
+        Color32::from_rgb(154, 56, 87),
+    ];
+    let index = nick.bytes().fold(0u32, |hash, b| {
+        hash.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    let color = COLORS[index as usize % COLORS.len()];
+    if ui.visuals().dark_mode {
+        color.lerp_to_gamma(Color32::WHITE, 0.56)
+    } else {
+        color
+    }
+}
+
+fn muted(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(166, 180, 198)
+    } else {
+        MUTED
+    }
+}
 fn caption(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).monospace().small().color(MUTED));
+    ui.label(RichText::new(text).strong().size(12.).color(muted(ui)));
 }
 fn action(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(label).strong().color(RAIL))
-            .fill(GOLD)
+        egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+            .fill(ACCENT)
             .min_size(egui::vec2(82., 32.)),
     )
     .clicked()
 }
 
+fn preference_file(name: &str) -> Option<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    let base = if cfg!(windows) {
+        env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }?;
+    Some(base.join("Gewnabber").join(name))
+}
+
 impl App {
+    fn settings(&mut self, ctx: &egui::Context) {
+        egui::Window::new("Settings")
+            .open(&mut self.settings_open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.)
+            .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 30.;
+                ui.spacing_mut().item_spacing.y = 8.;
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Button, egui::FontId::proportional(16.));
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Body, egui::FontId::proportional(16.));
+                ui.strong("Appearance");
+                let mut theme = ctx.theme();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut theme, egui::Theme::Light, "Light");
+                    ui.selectable_value(&mut theme, egui::Theme::Dark, "Dark");
+                });
+                if theme != ctx.theme() {
+                    ctx.set_theme(theme);
+                    if save_preference(
+                        "theme",
+                        if theme == egui::Theme::Dark {
+                            "dark"
+                        } else {
+                            "light"
+                        },
+                    )
+                    .is_none()
+                    {
+                        self.notice = "Could not save your theme preference.".into();
+                    }
+                }
+                ui.separator();
+                ui.strong("Conversation activity");
+                if ui
+                    .checkbox(&mut self.show_activity, "Show joins and parts")
+                    .changed()
+                {
+                    let saved = save_preference("show-join-parts", &self.show_activity.to_string());
+                    if saved.is_none() {
+                        self.notice = "Could not save your activity preference.".into();
+                    }
+                }
+            });
+    }
     fn connect(&mut self, ctx: &egui::Context) {
         let Some(jid) = address(&self.account, "goonfleet.com") else {
             self.notice = "Enter a valid Jabber ID.".into();
@@ -114,7 +232,8 @@ impl App {
             false
         }
     }
-    fn chat(&mut self, jid: BareJid, room: bool) -> Option<usize> {
+    fn chat(&mut self, jid: impl Into<Jid>, room: bool) -> Option<usize> {
+        let jid = jid.into();
         if let Some(i) = self
             .chats
             .iter()
@@ -130,6 +249,9 @@ impl App {
             jid,
             room,
             ready: !room,
+            nicks: BTreeSet::new(),
+            topic: String::new(),
+            pending_roster: None,
             draft: String::new(),
             unread: 0,
             lines: VecDeque::new(),
@@ -170,35 +292,100 @@ impl App {
                 self.notice = reason;
             }
             Update::Notice(s) => self.notice = s,
-            Update::Membership(jid, ready) => {
-                if let Some(c) = self.chats.iter_mut().find(|c| c.room && c.jid == jid) {
-                    c.ready = ready;
-                    if !ready {
-                        self.notice = format!(
-                            "Room unavailable: {jid}. Check access and nickname before rejoining."
-                        );
+            Update::Topic(room, topic) => {
+                if let Some(c) = self
+                    .chats
+                    .iter_mut()
+                    .find(|c| c.room && c.jid.as_str() == room.as_str())
+                {
+                    c.topic = topic;
+                }
+            }
+            Update::Roster(room, id, nicks) => {
+                if let Some(c) = self
+                    .chats
+                    .iter_mut()
+                    .find(|c| c.room && c.jid.as_str() == room.as_str())
+                    && c.pending_roster
+                        .as_ref()
+                        .is_some_and(|(request, _)| request == &id)
+                    && let Some((_, departed)) = c.pending_roster.take()
+                {
+                    c.nicks
+                        .extend(nicks.into_iter().filter(|nick| !departed.contains(nick)));
+                }
+            }
+            Update::Presence {
+                room,
+                nick,
+                present,
+                own,
+            } => {
+                if let Some(c) = self
+                    .chats
+                    .iter_mut()
+                    .find(|c| c.room && c.jid.as_str() == room.as_str())
+                {
+                    let was_ready = c.ready;
+                    if own {
+                        c.ready = present;
+                        if !present {
+                            c.nicks.clear();
+                            c.pending_roster = None;
+                            self.notice = format!(
+                                "Room unavailable: {room}. Check access and nickname before rejoining."
+                            );
+                        }
+                    }
+                    if let Some(nick) = nick {
+                        let changed = if present {
+                            c.nicks.insert(nick.clone())
+                        } else {
+                            if let Some((_, departed)) = &mut c.pending_roster {
+                                departed.insert(nick.clone());
+                            }
+                            c.nicks.remove(&nick)
+                        };
+                        if self.show_activity && was_ready && changed && !own {
+                            c.append(
+                                None,
+                                format!("{nick} {}", if present { "joined" } else { "left" }),
+                            );
+                        }
+                    }
+                    if own && present && !was_ready && self.session.is_some() {
+                        self.roster_serial += 1;
+                        let id = format!("occupants-{}", self.roster_serial);
+                        c.pending_roster = Some((id.clone(), BTreeSet::new()));
+                        self.command(Command::Roster(room, id));
                     }
                 }
             }
-            Update::Line(jid, room, sender, text) => {
+            Update::Line(jid, source, sender, text) => {
+                let bare = jid.to_bare();
+                let room = matches!(source, LineSource::Room | LineSource::LiveOccupant);
+                let private = source == LineSource::Private
+                    || (!room
+                        && jid.resource().is_some()
+                        && self
+                            .chats
+                            .iter()
+                            .any(|c| c.jid == jid || (c.room && c.jid.as_str() == bare.as_str())));
+                let sender = if private && source == LineSource::Direct {
+                    jid.resource().map_or(sender, |nick| nick.to_string())
+                } else {
+                    sender
+                };
+                let jid = if private { jid } else { bare.into() };
                 if room && !self.chats.iter().any(|c| c.room && c.jid == jid) {
                     return;
                 }
                 if let Some(i) = self.chat(jid, room) {
                     let c = &mut self.chats[i];
-                    if c.lines.len() == 200 {
-                        c.lines.pop_front();
+                    if source == LineSource::LiveOccupant {
+                        c.nicks.insert(sender.clone());
                     }
-                    let mins = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
-                        / 60;
-                    c.lines.push_back((
-                        format!("{:02}:{:02}", mins / 60 % 24, mins % 60),
-                        sender,
-                        text,
-                    ));
+                    c.append(Some(sender), text);
                     if self.selected != Some(i) {
                         c.unread = c.unread.saturating_add(1);
                     }
@@ -215,45 +402,50 @@ impl App {
                 let y = rect.top() + 6. + (i as f32 - 1.).abs() * 4.;
                 ui.painter().line_segment(
                     [egui::pos2(x, y + 17.), egui::pos2(x + 6., y)],
-                    egui::Stroke::new(4.0_f32, GOLD),
+                    egui::Stroke::new(4.0_f32, ACCENT),
                 );
             }
             ui.label(RichText::new("Gewnabber").strong().size(21.));
         });
         ui.add_space(22.);
-        caption(ui, "GOONFLEET  /  JABBER");
-        ui.separator();
         if self.online {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.dm, false, "Room");
-                ui.selectable_value(&mut self.dm, true, "Direct message");
-            });
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.dest).hint_text(if self.dm {
-                    "Pilot name or JID"
-                } else {
-                    "Room name or JID"
-                }),
-            );
-            if ui
-                .button(if self.dm { "Open DM" } else { "Join room" })
-                .clicked()
-                || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            {
-                self.open();
-            }
+            egui::CollapsingHeader::new("New conversation")
+                .default_open(self.chats.is_empty())
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.dm, false, "Room");
+                        ui.selectable_value(&mut self.dm, true, "Direct message");
+                    });
+                    let field = ui.add(egui::TextEdit::singleline(&mut self.dest).hint_text(
+                        if self.dm {
+                            "Pilot name or JID"
+                        } else {
+                            "Room name or JID"
+                        },
+                    ));
+                    if ui
+                        .button(if self.dm { "Open DM" } else { "Join room" })
+                        .clicked()
+                        || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        self.open();
+                    }
+                });
             ui.add_space(16.);
-            caption(ui, "CONVERSATIONS");
+            caption(ui, "Conversations");
             egui::ScrollArea::vertical()
                 .max_height((ui.available_height() - 90.).max(30.))
                 .show(ui, |ui| {
                     for (i, c) in self.chats.iter_mut().enumerate() {
                         let mut label = c.label();
                         if c.unread > 0 {
-                            label.push_str(&format!("  Â· {}", c.unread));
+                            label.push_str(&format!("  ({})", c.unread));
                         }
                         if ui
-                            .selectable_label(self.selected == Some(i), label)
+                            .add_sized(
+                                [ui.available_width(), 24.],
+                                egui::SelectableLabel::new(self.selected == Some(i), label),
+                            )
                             .on_hover_text(c.jid.to_string())
                             .clicked()
                         {
@@ -279,14 +471,21 @@ impl App {
                 self.chats.clear();
                 self.selected = None;
             }
+            if self.online {
+                ui.add(
+                    egui::Label::new(RichText::new(&self.account).small().color(muted(ui)))
+                        .truncate(),
+                )
+                .on_hover_text(&self.account);
+            }
             caption(
                 ui,
                 if self.online {
-                    "â—  ONLINE"
+                    "Connected"
                 } else if self.session.is_some() {
-                    "â—Œ  CONNECTING"
+                    "Connecting"
                 } else {
-                    "â—‹  OFFLINE"
+                    "Offline"
                 },
             );
         });
@@ -294,8 +493,7 @@ impl App {
 
     fn login(&mut self, ui: &mut Ui) {
         ui.add_space((ui.available_height() * 0.13).min(90.));
-        ui.set_max_width(420.);
-        caption(ui, "ACCOUNT ACCESS");
+        ui.set_width(ui.available_width().min(420.));
         ui.heading(RichText::new("Fleet sign-in").size(34.));
         ui.label("Connect with your Jabber account.");
         ui.add_space(14.);
@@ -327,7 +525,7 @@ impl App {
         if action(
             ui,
             if self.session.is_some() {
-                "Connectingâ€¦"
+                "Connecting..."
             } else {
                 "Connect"
             },
@@ -341,14 +539,8 @@ impl App {
         let c = &mut self.chats[i];
         c.unread = 0;
         ui.horizontal(|ui| {
-            caption(
-                ui,
-                if c.room {
-                    "FLEET ROOM"
-                } else {
-                    "DIRECT MESSAGE"
-                },
-            );
+            ui.add(egui::Label::new(RichText::new(c.label()).strong().size(21.)).truncate())
+                .on_hover_text(c.jid.to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button(if c.room { "Leave room" } else { "Close DM" })
@@ -361,51 +553,123 @@ impl App {
         if self.selected.is_none() {
             let c = self.chats.remove(i);
             if c.room
-                && let Ok(full) = c.jid.with_resource_str(&self.nick)
+                && let Ok(full) = c.jid.to_bare().with_resource_str(&self.nick)
             {
                 self.command(Command::Leave(full));
             }
             return;
         }
-        ui.heading(c.label());
-        ui.weak(c.jid.to_string());
+        if c.room {
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(8)
+                .inner_margin(8)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::CollapsingHeader::new("Channel topic")
+                        .id_salt((&c.jid, "topic"))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(76.)
+                                .id_salt((&c.jid, "topic-text"))
+                                .show(ui, |ui| {
+                                    ui.label(if c.topic.is_empty() {
+                                        "No topic set."
+                                    } else {
+                                        &c.topic
+                                    });
+                                });
+                        });
+                });
+        }
         ui.separator();
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             let mut send = false;
-            ui.horizontal(|ui| {
-                let response = ui.add_enabled(
-                    c.ready,
-                    egui::TextEdit::singleline(&mut c.draft)
-                        .char_limit(4096)
-                        .desired_width((ui.available_width() - 96.).max(80.))
-                        .hint_text("Write a messageâ€¦"),
-                );
-                send = action(ui, "Send", c.ready && !c.draft.trim().is_empty())
-                    || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if send {
-                    response.request_focus();
-                }
-            });
-            ui.separator();
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(12)
+                .inner_margin(7)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let response = ui.add_enabled(
+                            c.ready,
+                            egui::TextEdit::singleline(&mut c.draft)
+                                .frame(false)
+                                .margin(egui::Margin::symmetric(6, 6))
+                                .min_size(egui::vec2(0., 32.))
+                                .vertical_align(egui::Align::Center)
+                                .char_limit(4096)
+                                .desired_width(
+                                    (ui.available_width()
+                                        - 82.
+                                        - ui.spacing().item_spacing.x
+                                        - 12.)
+                                        .max(16.),
+                                )
+                                .hint_text("Write a message..."),
+                        );
+                        send = action(ui, "Send", c.ready && !c.draft.trim().is_empty())
+                            || (response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if send {
+                            response.request_focus();
+                        }
+                    })
+                });
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt((&c.jid, c.room))
+                    .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if c.lines.is_empty() {
                             ui.weak(if c.ready {
                                 "No messages yet."
                             } else {
-                                "Waiting for room membershipâ€¦"
+                                "Waiting for room membership..."
                             });
                         }
+                        ui.spacing_mut().item_spacing.y = 3.;
                         for (time, sender, body) in &c.lines {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(sender).strong().color(GOLD));
-                                caption(ui, &format!("{time} UTC"));
-                            });
-                            ui.add(egui::Label::new(body).wrap());
-                            ui.add_space(4.);
+                            let Some(sender) = sender else {
+                                if self.show_activity {
+                                    ui.label(
+                                        RichText::new(format!("{time}   {body}"))
+                                            .small()
+                                            .color(muted(ui)),
+                                    );
+                                }
+                                continue;
+                            };
+                            let mut line = egui::text::LayoutJob::default();
+                            for (part, gap, font, color) in [
+                                (time.as_str(), 0., egui::FontId::monospace(12.), muted(ui)),
+                                (
+                                    sender.as_str(),
+                                    9.,
+                                    egui::FontId::monospace(14.),
+                                    nick_color(ui, sender),
+                                ),
+                                (
+                                    body.as_str(),
+                                    8.,
+                                    egui::FontId::proportional(15.),
+                                    ui.visuals().text_color(),
+                                ),
+                            ] {
+                                line.append(
+                                    part,
+                                    gap,
+                                    egui::TextFormat {
+                                        font_id: font,
+                                        color,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            ui.add(egui::Label::new(line).wrap())
+                                .on_hover_text(format!("{time} UTC"));
                         }
                     });
             });
@@ -425,12 +689,17 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        for _ in 0..128 {
+        for i in 0..128 {
             let Some(s) = self.session.as_mut() else {
                 break;
             };
             match s.updates.try_recv() {
-                Ok(e) => self.update_event(e),
+                Ok(e) => {
+                    self.update_event(e);
+                    if i == 127 {
+                        ctx.request_repaint();
+                    }
+                }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     self.update_event(Update::End("Connection closed.".into()));
                     break;
@@ -438,20 +707,119 @@ impl eframe::App for App {
                 Err(_) => break,
             }
         }
-        egui::SidePanel::left("rail")
-            .exact_width(222.)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(RAIL).inner_margin(16))
-            .show(ctx, |ui| self.sidebar(ui));
+        {
+            egui::TopBottomPanel::top("buffer controls")
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.panel_fill)
+                        .inner_margin(9),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.online
+                            && ui
+                                .selectable_label(!self.channels_hidden, "Channels")
+                                .clicked()
+                        {
+                            self.channels_hidden = !self.channels_hidden;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Settings").clicked() {
+                                self.settings_open = true;
+                            }
+                            if self.online
+                                && self.selected.is_some_and(|i| self.chats[i].room)
+                                && ui.selectable_label(!self.nicks_hidden, "Members").clicked()
+                            {
+                                self.nicks_hidden = !self.nicks_hidden;
+                            }
+                        });
+                    });
+                });
+        }
+        if !self.online || !self.channels_hidden {
+            egui::SidePanel::left("rail")
+                .exact_width(190.)
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.faint_bg_color)
+                        .inner_margin(12),
+                )
+                .show(ctx, |ui| self.sidebar(ui));
+        }
+        if self.online
+            && !self.nicks_hidden
+            && let Some(c) = self.selected.map(|i| &self.chats[i]).filter(|c| c.room)
+        {
+            let mut open_member = None;
+            egui::SidePanel::right("occupants")
+                .exact_width(144.)
+                .frame(
+                    egui::Frame::new()
+                        .fill(ctx.style().visuals.faint_bg_color)
+                        .inner_margin(12),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Members");
+                        caption(ui, &c.nicks.len().to_string());
+                    });
+                    ui.separator();
+                    if c.nicks.is_empty() {
+                        ui.label(
+                            RichText::new("Waiting for room members...")
+                                .small()
+                                .color(muted(ui)),
+                        );
+                    }
+                    egui::ScrollArea::vertical().id_salt(&c.jid).show_rows(
+                        ui,
+                        19.,
+                        c.nicks.len(),
+                        |ui, rows| {
+                            for nick in c.nicks.iter().skip(rows.start).take(rows.len()) {
+                                ui.horizontal(|ui| {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(8., 16.),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        3.,
+                                        nick_color(ui, nick),
+                                    );
+                                    let row = ui
+                                        .add_sized(
+                                            [ui.available_width(), 19.],
+                                            egui::Label::new(nick)
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Double-click to message {nick}"));
+                                    if row.double_clicked() {
+                                        open_member = c.jid.to_bare().with_resource_str(nick).ok();
+                                    }
+                                });
+                            }
+                        },
+                    );
+                });
+            if let Some(peer) = open_member
+                && let Some(i) = self.chat(peer, false)
+            {
+                self.selected = Some(i);
+            }
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(15, 20, 25))
-                    .inner_margin(24),
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(14),
             )
             .show(ctx, |ui| {
                 if !self.notice.is_empty() {
-                    ui.colored_label(GOLD, &self.notice);
+                    ui.colored_label(ui.visuals().error_fg_color, &self.notice);
                     ui.separator();
                 }
                 if !self.online {
@@ -460,17 +828,24 @@ impl eframe::App for App {
                     self.conversation(ui, i);
                 } else {
                     ui.add_space(40.);
-                    caption(ui, "FLEET COMMS");
                     ui.heading("Open a conversation");
-                    ui.label("Join a room or enter a pilotâ€™s Jabber ID in the sidebar.");
+                    ui.label("Join a room or enter a pilot's Jabber ID in the sidebar.");
                 }
             });
+        self.settings(ctx);
     }
 }
+fn save_preference(name: &str, value: &str) -> Option<()> {
+    let path = preference_file(name)?;
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    std::fs::write(path, value).ok()
+}
+
 fn main() -> eframe::Result<()> {
     let _ = tokio_xmpp::rustls::crypto::ring::default_provider().install_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(app_icon())
             .with_inner_size([920., 620.])
             .with_min_inner_size([660., 480.]),
         ..Default::default()
@@ -479,20 +854,289 @@ fn main() -> eframe::Result<()> {
         "Gewnabber",
         options,
         Box::new(|cc| {
-            let mut style = (*cc.egui_ctx.style()).clone();
-            style.visuals = egui::Visuals::dark();
-            style.visuals.selection.bg_fill = Color32::from_rgb(79, 65, 38);
-            style.spacing.item_spacing = egui::vec2(8., 8.);
-            style.spacing.button_padding = egui::vec2(10., 5.);
-            cc.egui_ctx.set_style(style);
-            Ok(Box::<App>::default())
+            let dark = preference_file("theme")
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .as_deref()
+                == Some("dark");
+            cc.egui_ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                cc.egui_ctx.style_mut_of(theme, |style| {
+                    let v = &mut style.visuals;
+                    if theme == egui::Theme::Light {
+                        v.panel_fill = Color32::WHITE;
+                        v.faint_bg_color = RAIL;
+                        v.override_text_color = Some(INK);
+                        v.window_fill = Color32::WHITE;
+                        v.extreme_bg_color = Color32::from_rgb(241, 244, 248);
+                        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(230, 235, 242);
+                        v.selection.bg_fill = Color32::from_rgb(212, 228, 253);
+                        v.selection.stroke.color = ACCENT;
+                    } else {
+                        v.panel_fill = Color32::from_rgb(23, 28, 36);
+                        v.faint_bg_color = Color32::from_rgb(33, 41, 52);
+                        v.override_text_color = Some(Color32::from_rgb(231, 237, 245));
+                        v.window_fill = v.faint_bg_color;
+                        v.extreme_bg_color = Color32::from_rgb(44, 54, 68);
+                        v.selection.bg_fill = Color32::from_rgb(50, 74, 105);
+                    }
+                    v.window_corner_radius = egui::CornerRadius::same(12);
+                    for widget in [
+                        &mut v.widgets.inactive,
+                        &mut v.widgets.hovered,
+                        &mut v.widgets.active,
+                    ] {
+                        widget.corner_radius = egui::CornerRadius::same(7);
+                    }
+                    style.spacing.item_spacing = egui::vec2(7., 5.);
+                    style.spacing.button_padding = egui::vec2(8., 4.);
+                });
+            }
+            let app = App {
+                #[cfg(windows)]
+                notice: if tray::install(cc) {
+                    String::new()
+                } else {
+                    "Windows notification icon unavailable. Closing the window will quit Gewnabber."
+                        .into()
+                },
+                show_activity: preference_file("show-join-parts")
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .as_deref()
+                    == Some("true"),
+                ..Default::default()
+            };
+            Ok(Box::new(app))
         }),
     )
+}
+
+fn app_icon() -> egui::IconData {
+    let mut rgba = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            let corner = (x - x.clamp(7, 24)).pow(2) + (y - y.clamp(7, 24)).pow(2);
+            let stripe = x + y / 3;
+            let mark = ((11..14).contains(&stripe) && (12..24).contains(&y))
+                || ((17..20).contains(&stripe) && (7..21).contains(&y))
+                || ((23..26).contains(&stripe) && (9..24).contains(&y));
+            rgba.extend_from_slice(&if corner > 49 {
+                [0, 0, 0, 0]
+            } else if mark {
+                [255, 255, 255, 255]
+            } else {
+                ACCENT.to_array()
+            });
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: 32,
+        height: 32,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_text_rasterizes_at_the_current_monitor_scale() {
+        let ctx = egui::Context::default();
+        let mut app = App {
+            settings_open: true,
+            ..Default::default()
+        };
+        for scale in [1.0, 1.5, 2.0, 1.0] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(input.clone(), |ctx| app.settings(ctx));
+            let frame = ctx.run(input, |ctx| app.settings(ctx));
+            assert_eq!(frame.pixels_per_point, scale);
+            let title = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Appearance" => Some(&t.galley),
+                    _ => None,
+                })
+                .expect("Settings should render its appearance controls");
+            assert_eq!(title.pixels_per_point, scale);
+            ctx.fonts(|fonts| assert!(fonts.image().pixels.iter().any(|&a| a > 0.0 && a < 1.0)));
+        }
+    }
+
+    #[test]
+    fn short_messages_render_as_one_row_in_a_narrow_buffer() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        let room = address("elysium", "conference.goonfleet.com").unwrap();
+        app.selected = app.chat(room.clone(), true);
+        app.update_event(Update::Line(
+            room.into(),
+            LineSource::LiveOccupant,
+            "Pilot".into(),
+            "Hello fleet".into(),
+        ));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300., 400.),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.conversation(ui, 0));
+        });
+        let transcript = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text.contains("Hello fleet") => {
+                    Some(&t.galley)
+                }
+                _ => None,
+            })
+            .expect("message is visible in the transcript");
+        assert!(transcript.job.text.contains("Pilot"));
+        assert_eq!(transcript.rows.len(), 1);
+        let text_center = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => {
+                        Some(t.pos.y + t.galley.size().y / 2.)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!((text_center("Write a message...") - text_center("Send")).abs() <= 1.);
+    }
+
+    #[test]
+    fn private_replies_stay_with_the_selected_occupant() {
+        let mut app = App::default();
+        let room: BareJid = "fleet@conference.example.org".parse().unwrap();
+        app.chat(room.clone(), true);
+        let pilot: Jid = room.with_resource_str("Pilot One").unwrap().into();
+        let i = app.chat(pilot.clone(), false).unwrap();
+        app.update_event(Update::Line(
+            pilot.clone(),
+            LineSource::Private,
+            "You".into(),
+            "hello".into(),
+        ));
+        app.update_event(Update::Line(
+            pilot,
+            LineSource::Direct,
+            "fleet".into(),
+            "reply".into(),
+        ));
+        app.update_event(Update::Line(
+            "pilot@example.org/mobile".parse().unwrap(),
+            LineSource::Direct,
+            "pilot".into(),
+            "ordinary DM".into(),
+        ));
+        assert_eq!(app.chats[i].label(), "@Pilot One");
+        assert_eq!(app.chats[i].lines.len(), 2);
+        assert_eq!(app.chats[i].lines[1].1.as_deref(), Some("Pilot One"));
+        assert_eq!(app.chats[2].jid.as_str(), "pilot@example.org");
+        assert!(app.chats[0].lines.is_empty());
+    }
+
+    #[test]
+    fn room_roster_tracks_presence_even_when_hidden() {
+        let mut app = App {
+            nicks_hidden: true,
+            ..Default::default()
+        };
+        let room = address("elysium", "conference.goonfleet.com").unwrap();
+        app.chat(room.clone(), true);
+        let presence = |nick: &str, present: bool, own: bool| Update::Presence {
+            room: room.clone(),
+            nick: Some(nick.into()),
+            present,
+            own,
+        };
+        app.update_event(presence("Guest", true, false));
+        app.update_event(presence("Guest", true, false));
+        assert!(!app.chats[0].ready);
+        assert_eq!(app.chats[0].nicks.len(), 1);
+        app.update_event(presence("Me", true, true));
+        app.update_event(presence("Guest", false, false));
+        assert!(app.chats[0].ready);
+        assert_eq!(app.chats[0].nicks.len(), 1);
+        assert!(app.chats[0].nicks.contains("Me"));
+        app.update_event(presence("Me", false, true));
+        assert!(app.chats[0].nicks.is_empty());
+    }
+
+    #[test]
+    fn roster_snapshot_respects_parts_and_live_senders() {
+        let mut app = App::default();
+        let room = address("elysium", "conference.goonfleet.com").unwrap();
+        app.chat(room.clone(), true);
+        app.chats[0].pending_roster = Some(("occupants-1".into(), BTreeSet::new()));
+        app.update_event(Update::Presence {
+            room: room.clone(),
+            nick: Some("Departed".into()),
+            present: false,
+            own: false,
+        });
+        app.update_event(Update::Roster(
+            room.clone(),
+            "occupants-1".into(),
+            vec!["Quiet".into(), "Departed".into()],
+        ));
+        app.update_event(Update::Line(
+            room.clone().into(),
+            LineSource::Room,
+            "Yesterday".into(),
+            "Earlier".into(),
+        ));
+        app.update_event(Update::Line(
+            room.into(),
+            LineSource::LiveOccupant,
+            "Speaker".into(),
+            "Hello".into(),
+        ));
+        assert_eq!(
+            app.chats[0].nicks,
+            BTreeSet::from(["Quiet".into(), "Speaker".into()])
+        );
+    }
+
+    #[test]
+    fn join_part_filter_skips_initial_roster_and_duplicate_presence() {
+        let mut app = App::default();
+        let room = address("elysium", "conference.goonfleet.com").unwrap();
+        app.chat(room.clone(), true);
+        let presence = |name: &str, present, own| Update::Presence {
+            room: room.clone(),
+            nick: Some(name.into()),
+            present,
+            own,
+        };
+        app.update_event(presence("Me", true, true));
+        app.update_event(presence("Quiet", true, false));
+        assert!(app.chats[0].lines.is_empty());
+        app.show_activity = true;
+        app.update_event(presence("Quiet", true, false));
+        app.update_event(presence("Visitor", true, false));
+        app.update_event(presence("Visitor", false, false));
+        assert_eq!(app.chats[0].lines.len(), 2);
+        assert_eq!(app.chats[0].lines[1].2, "Visitor left");
+    }
 
     #[test]
     fn resolves_short_names_and_preserves_explicit_service() {
@@ -519,8 +1163,8 @@ mod tests {
         app.chat(jid.clone(), true);
         for n in 0..205 {
             app.update_event(Update::Line(
-                jid.clone(),
-                true,
+                jid.clone().into(),
+                LineSource::Room,
                 "Pilot".into(),
                 n.to_string(),
             ));
@@ -528,7 +1172,12 @@ mod tests {
         assert_eq!(app.chats[0].lines.len(), 200);
         assert_eq!(app.chats[0].lines[0].2, "5");
         app.chats.clear();
-        app.update_event(Update::Line(jid, true, "Pilot".into(), "late echo".into()));
+        app.update_event(Update::Line(
+            jid.into(),
+            LineSource::Room,
+            "Pilot".into(),
+            "late echo".into(),
+        ));
         assert!(app.chats.is_empty());
     }
 }

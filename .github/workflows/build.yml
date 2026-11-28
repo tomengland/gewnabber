@@ -18,10 +18,22 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable test --release --locked
       - run: cargo +stable build --release --locked
+      - if: runner.os == 'Windows'
+        run: Compress-Archive -Path target/release/gewnabber.exe -DestinationPath gewnabber-windows-x86_64.zip
+      - if: runner.os == 'Linux'
+        run: tar -C target/release -czf "$GITHUB_WORKSPACE/gewnabber-linux-$(uname -m).tar.gz" gewnabber
+      - if: runner.os == 'macOS'
+        run: |
+          mkdir -p Gewnabber.app/Contents/MacOS
+          cp target/release/gewnabber Gewnabber.app/Contents/MacOS/
+          cp packaging/Info.plist Gewnabber.app/Contents/
+          plutil -lint Gewnabber.app/Contents/Info.plist
+          codesign --force --sign - Gewnabber.app
+          ditto -c -k --keepParent Gewnabber.app "gewnabber-macos-$(uname -m).zip"
       - uses: actions/upload-artifact@v4
         with:
           name: gewnabber-${{ matrix.os }}
           path: |
-            target/release/gewnabber
-            target/release/gewnabber.exe
+            gewnabber-*.zip
+            gewnabber-*.tar.gz
           if-no-files-found: error
