@@ -1,0 +1,182 @@
+use eframe::egui;
+use futures_util::StreamExt;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_xmpp::{
+    Client, Event, Stanza,
+    connect::DnsConfig,
+    jid::{BareJid, FullJid, Jid},
+    parsers::{
+        iq::Iq,
+        message::{Message, MessageType},
+        muc::Muc,
+        presence::{Presence, Type},
+    },
+};
+
+pub enum Command {
+    Join(FullJid),
+    Leave(FullJid),
+    Send(BareJid, bool, String),
+}
+
+pub enum Update {
+    Online,
+    End(String),
+    Membership(BareJid, bool),
+    Line(BareJid, bool, String, String),
+    Notice(String),
+}
+
+pub struct Session {
+    pub commands: mpsc::Sender<Command>,
+    pub updates: mpsc::Receiver<Update>,
+}
+
+struct Feed(mpsc::Sender<Update>, egui::Context);
+impl Feed {
+    async fn post(&self, event: Update) {
+        if self.0.send(event).await.is_ok() {
+            self.1.request_repaint();
+        }
+    }
+}
+
+pub fn start(jid: BareJid, password: String, host: String, ctx: egui::Context) -> Session {
+    let (commands, rx) = mpsc::channel(32);
+    let (tx, updates) = mpsc::channel(128);
+    std::thread::spawn(move || {
+        let feed = Feed(tx, ctx);
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(async {
+                let dns = if host.is_empty() {
+                    DnsConfig::srv_default_client(jid.domain().as_ref())
+                } else {
+                    DnsConfig::NoSrv {
+                        host,
+                        port: 5222,
+                        resolver: None,
+                    }
+                };
+                let client = Client::new_starttls(jid, password, dns, Default::default());
+                if let Err(reason) = run(client, rx, &feed).await {
+                    feed.post(Update::End(reason)).await;
+                }
+            }),
+            Err(err) => {
+                let _ = feed.0.blocking_send(Update::End(err.to_string()));
+                feed.1.request_repaint();
+            }
+        }
+    });
+    Session { commands, updates }
+}
+
+async fn transmit(client: &mut Client, stanza: Stanza) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(20), client.send_stanza(stanza))
+        .await
+        .map_err(|_| "Sending timed out. Sign in again.".to_owned())?
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+async fn run(
+    mut client: Client,
+    mut rx: mpsc::Receiver<Command>,
+    feed: &Feed,
+) -> Result<(), String> {
+    let mut online = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(35));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline, if !online => return Err("Connection timed out. Check your server and try again.".into()),
+            cmd = rx.recv() => match cmd {
+                None => { let _ = tokio::time::timeout(Duration::from_secs(2), client.send_end()).await; return Ok(()); }
+                Some(Command::Join(full)) => transmit(&mut client, Presence::available().with_to(full).with_payload(Muc::new()).into()).await?,
+                Some(Command::Leave(full)) => transmit(&mut client, Presence::unavailable().with_to(full).into()).await?,
+                Some(Command::Send(dest, room, body)) => {
+                    let to = Jid::from(dest.clone());
+                    let msg = if room { Message::groupchat(to) } else { Message::chat(to) };
+                    transmit(&mut client, msg.with_body(String::new().into(), body.clone()).into()).await?;
+                    if !room { feed.post(Update::Line(dest, false, "You".into(), body)).await; }
+                }
+            },
+            event = client.next() => match event {
+                None => return Err("The server closed the connection.".into()),
+                Some(Event::Disconnected(e)) => return Err(e.to_string()),
+                Some(Event::Online { .. }) => {
+                    transmit(&mut client, Presence::available().into()).await?;
+                    online = true;
+                    feed.post(Update::Online).await;
+                }
+                Some(Event::Stanza(Stanza::Iq(Iq::Get { from, id, payload, .. }))) if payload.is("ping", "urn:xmpp:ping") => {
+                    transmit(&mut client, Iq::Result { to: from, from: None, id, payload: None }.into()).await?;
+                }
+                Some(Event::Stanza(stanza)) => {
+                    if let Some(update) = interpret(stanza) { feed.post(update).await; }
+                }
+            }
+        }
+    }
+}
+
+fn interpret(stanza: Stanza) -> Option<Update> {
+    match stanza {
+        Stanza::Message(m) => {
+            let from = m.from.as_ref()?;
+            if m.type_ == MessageType::Error {
+                return Some(Update::Notice(format!("Message rejected by {from}.")));
+            }
+            let room = m.type_ == MessageType::Groupchat;
+            let (_, body) = m.get_best_body(vec!["en"])?;
+            let sender = if room {
+                from.resource().map(|n| n.as_str()).unwrap_or("Room")
+            } else {
+                from.node()
+                    .map(|n| n.as_str())
+                    .unwrap_or(from.domain().as_str())
+            };
+            Some(Update::Line(
+                from.to_bare(),
+                room,
+                sender.into(),
+                body.chars().take(4096).collect(),
+            ))
+        }
+        Stanza::Presence(p) => {
+            let from = p.from?;
+            let own = p.payloads.iter().any(|x| {
+                x.is("x", "http://jabber.org/protocol/muc#user")
+                    && x.children()
+                        .any(|s| s.name() == "status" && s.attr("code") == Some("110"))
+            });
+            if p.type_ == Type::Error || own {
+                Some(Update::Membership(from.to_bare(), p.type_ == Type::None))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_xmpp::parsers::muc::{MucUser, user::Status};
+    #[test]
+    fn only_self_presence_confirms_room_membership() {
+        let occupant: FullJid = "fleet@conference.example.org/Pilot".parse().unwrap();
+        let p = Presence::available().with_from(occupant);
+        assert!(interpret(p.clone().into()).is_none());
+        let p = p.with_payload(MucUser::new().with_statuses(vec![Status::SelfPresence]));
+        assert!(matches!(
+            interpret(p.into()),
+            Some(Update::Membership(_, true))
+        ));
+    }
+}
