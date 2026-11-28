@@ -10,13 +10,13 @@ use tokio_xmpp::{
         disco::{DiscoItemsQuery, DiscoItemsResult},
         iq::Iq,
         message::{Message, MessageType},
-        muc::{Muc, MucUser},
+        muc::{Muc, MucUser, muc::History},
         presence::{Presence, Type},
     },
 };
 
 pub enum Command {
-    Join(FullJid),
+    Join(FullJid, Option<i64>),
     Roster(BareJid, String),
     Leave(FullJid),
     Send(Jid, bool, String),
@@ -113,7 +113,14 @@ async fn run(
             _ = &mut deadline, if !online => return Err("Connection timed out. Check your server and try again.".into()),
             cmd = rx.recv() => match cmd {
                 None => { let _ = tokio::time::timeout(Duration::from_secs(2), client.send_end()).await; return Ok(()); }
-                Some(Command::Join(full)) => transmit(&mut client, Presence::available().with_to(full).with_payload(Muc::new()).into()).await?,
+                Some(Command::Join(full, since)) => {
+                    let mut muc = Muc::new();
+                    if let Some(stamp) = since.and_then(chrono::DateTime::from_timestamp_millis) {
+                        let history = History::new().with_since(tokio_xmpp::parsers::date::DateTime(stamp.fixed_offset()));
+                        muc = muc.with_history(history);
+                    }
+                    transmit(&mut client, Presence::available().with_to(full).with_payload(muc).into()).await?;
+                }
                 Some(Command::Roster(room, id)) => transmit(&mut client, Iq::from_get(id, DiscoItemsQuery { node: None, rsm: None }).with_to(room.into()).into()).await?,
                 Some(Command::Leave(full)) => transmit(&mut client, Presence::unavailable().with_to(full).into()).await?,
                 Some(Command::Send(dest, room, body)) => {

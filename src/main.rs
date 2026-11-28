@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod network;
+mod storage;
 #[cfg(windows)]
 mod tray;
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -25,11 +26,12 @@ struct Chat {
     pending_roster: Option<(String, BTreeSet<String>)>,
     draft: String,
     unread: usize,
-    lines: VecDeque<(String, Option<String>, String)>,
+    history_since: Option<i64>,
+    lines: VecDeque<storage::Line>,
 }
 impl Chat {
     fn append(&mut self, sender: Option<String>, text: String) {
-        if self.lines.len() == 200 {
+        if self.lines.len() == storage::BUFFER_LIMIT {
             self.lines.pop_front();
         }
         let mins = SystemTime::now()
@@ -62,6 +64,10 @@ struct App {
     logo: Option<egui::TextureHandle>,
     account: String,
     password: String,
+    pending_login: Option<storage::Login>,
+    manual_sign_in: bool,
+    storage: Option<storage::Storage>,
+    log_folder_edit: String,
     host: String,
     nick: String,
     session: Option<Session>,
@@ -185,6 +191,25 @@ impl App {
                     }
                 }
                 ui.separator();
+                ui.strong("Channel logs");
+                ui.label("Restore the latest 200 lines per room. Changing folders leaves existing logs in place.");
+                ui.text_edit_singleline(&mut self.log_folder_edit);
+                if let Some(store) = &mut self.storage {
+                    if let Some(err) = &store.log_error { ui.colored_label(ui.visuals().error_fg_color, err); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Default folder").clicked() && let Some(path) = preference_file("logs") {
+                            self.log_folder_edit = path.display().to_string();
+                        }
+                        let folder = std::path::Path::new(self.log_folder_edit.trim());
+                        if ui.add_enabled(folder != store.folder || store.log_error.is_some(), egui::Button::new("Use folder")).clicked() {
+                            match store.change_folder(folder) {
+                                Ok(()) => self.notice = "Channel log folder saved.".into(),
+                                Err(err) => self.notice = format!("Could not change log folder: {err}"),
+                            }
+                        }
+                    });
+                }
+                ui.separator();
                 ui.strong("Conversation activity");
                 if ui
                     .checkbox(&mut self.show_activity, "Show joins and parts")
@@ -216,10 +241,17 @@ impl App {
         self.selected = None;
         self.session = Some(network::start(
             jid,
-            std::mem::take(&mut self.password),
+            self.password.clone(),
             self.host.trim().into(),
             ctx.clone(),
         ));
+        let password = std::mem::take(&mut self.password);
+        self.pending_login = (!self.manual_sign_in).then(|| storage::Login {
+            account: self.account.clone(),
+            host: self.host.trim().into(),
+            nick: self.nick.clone(),
+            password,
+        });
     }
     fn command(&mut self, cmd: Command) -> bool {
         if self
@@ -246,6 +278,13 @@ impl App {
             self.notice = "Conversation limit reached. Close one to open another.".into();
             return None;
         }
+        let mut history = Default::default();
+        if room && let Some(store) = &self.storage {
+            match store.tail(&self.account, jid.as_str()) {
+                Ok(tail) => history = tail,
+                Err(err) => self.notice = format!("Could not restore channel history: {err}"),
+            }
+        }
         self.chats.push(Chat {
             jid,
             room,
@@ -255,7 +294,8 @@ impl App {
             pending_roster: None,
             draft: String::new(),
             unread: 0,
-            lines: VecDeque::new(),
+            lines: history.0,
+            history_since: history.1,
         });
         Some(self.chats.len() - 1)
     }
@@ -279,15 +319,48 @@ impl App {
         self.notice.clear();
         if !self.dm && !self.chats[i].ready {
             if let Ok(full) = jid.with_resource_str(&self.nick) {
-                self.command(Command::Join(full));
+                self.command(Command::Join(full, self.chats[i].history_since));
             }
         }
         self.dest.clear();
     }
     fn update_event(&mut self, event: Update) {
         match event {
-            Update::Online => self.online = true,
+            Update::Online => {
+                if self.online {
+                    return;
+                }
+                self.online = true;
+                if let Some(login) = self.pending_login.take() {
+                    if let Err(err) = login.save() {
+                        self.notice = format!(
+                            "Connected. Could not save sign-in in the system credential store: {err}"
+                        );
+                    }
+                } else if self.manual_sign_in
+                    && let Err(err) = storage::Login::forget()
+                {
+                    self.notice = format!("Could not clear saved sign-in: {err}");
+                }
+                if let Some(store) = &self.storage {
+                    match store.rooms(&self.account) {
+                        Ok(rooms) => {
+                            for room in rooms {
+                                if let Ok(jid) = room.parse::<BareJid>()
+                                    && let Ok(full) = jid.with_resource_str(&self.nick)
+                                    && let Some(i) = self.chat(jid, true)
+                                {
+                                    self.selected.get_or_insert(i);
+                                    self.command(Command::Join(full, self.chats[i].history_since));
+                                }
+                            }
+                        }
+                        Err(err) => self.notice = format!("Could not restore rooms: {err}"),
+                    }
+                }
+            }
             Update::End(reason) => {
+                self.pending_login = None;
                 self.online = false;
                 self.session = None;
                 self.notice = reason;
@@ -330,6 +403,13 @@ impl App {
                     let was_ready = c.ready;
                     if own {
                         c.ready = present;
+                        if present
+                            && !was_ready
+                            && let Some(store) = &self.storage
+                            && let Err(err) = store.set_joined(&self.account, room.as_str(), true)
+                        {
+                            self.notice = format!("Could not remember room: {err}");
+                        }
                         if !present {
                             c.nicks.clear();
                             c.pending_roster = None;
@@ -352,6 +432,15 @@ impl App {
                                 None,
                                 format!("{nick} {}", if present { "joined" } else { "left" }),
                             );
+                            if let Some(store) = &self.storage
+                                && let Err(err) = store.append(
+                                    &self.account,
+                                    room.as_str(),
+                                    c.lines.back().unwrap(),
+                                )
+                            {
+                                self.notice = format!("Could not write channel log: {err}");
+                            }
                         }
                     }
                     if own && present && !was_ready && self.session.is_some() {
@@ -387,6 +476,13 @@ impl App {
                         c.nicks.insert(sender.clone());
                     }
                     c.append(Some(sender), text);
+                    if room
+                        && let Some(store) = &self.storage
+                        && let Err(err) =
+                            store.append(&self.account, c.jid.as_str(), c.lines.back().unwrap())
+                    {
+                        self.notice = format!("Could not write channel log: {err}");
+                    }
                     if self.selected != Some(i) {
                         c.unread = c.unread.saturating_add(1);
                     }
@@ -461,8 +557,12 @@ impl App {
                     .clicked()
             {
                 self.session = None;
+                self.pending_login = None;
                 self.online = false;
                 self.notice.clear();
+                if let Err(err) = storage::Login::forget() {
+                    self.notice = format!("Could not remove saved sign-in: {err}");
+                }
                 self.chats.clear();
                 self.selected = None;
             }
@@ -507,6 +607,13 @@ impl App {
                     .desired_width(f32::INFINITY),
             );
             enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut remember = !self.manual_sign_in;
+            if ui
+                .checkbox(&mut remember, "Sign in automatically on this device")
+                .changed()
+            {
+                self.manual_sign_in = !remember;
+            }
             ui.collapsing("Connection options", |ui| {
                 ui.label("Connect server");
                 ui.add(egui::TextEdit::singleline(&mut self.host).hint_text("Automatic discovery"));
@@ -551,6 +658,11 @@ impl App {
                 && let Ok(full) = c.jid.to_bare().with_resource_str(&self.nick)
             {
                 self.command(Command::Leave(full));
+                if let Some(store) = &self.storage
+                    && let Err(err) = store.set_joined(&self.account, c.jid.as_str(), false)
+                {
+                    self.notice = format!("Could not forget room: {err}");
+                }
             }
             return;
         }
@@ -899,7 +1011,7 @@ fn main() -> eframe::Result<()> {
                 ),
                 egui::TextureOptions::LINEAR,
             );
-            let app = App {
+            let mut app = App {
                 logo: Some(logo),
                 #[cfg(windows)]
                 notice: if tray::install(cc) {
@@ -914,6 +1026,28 @@ fn main() -> eframe::Result<()> {
                     == Some("true"),
                 ..Default::default()
             };
+            if let Some(root) = preference_file("") {
+                match storage::Storage::open(&root) {
+                    Ok(store) => {
+                        app.log_folder_edit = store.folder.display().to_string();
+                        app.storage = Some(store);
+                    }
+                    Err(err) => app.notice = format!("Channel storage unavailable: {err}"),
+                }
+            }
+            match storage::Login::load() {
+                Ok(Some(login)) => {
+                    app.account = login.account;
+                    app.password = login.password;
+                    app.nick = login.nick;
+                    app.host = login.host;
+                    app.connect(&cc.egui_ctx);
+                    // The vault already holds this login. Only new manual credentials need saving.
+                    app.pending_login = None;
+                }
+                Err(err) => app.notice = format!("Saved sign-in unavailable: {err}"),
+                Ok(None) => {}
+            }
             Ok(Box::new(app))
         }),
     )
@@ -928,6 +1062,59 @@ fn app_icon() -> egui::IconData {
 mod tests {
     use super::*;
 
+    #[test]
+    fn restart_rejoins_only_saved_rooms_and_restores_a_bounded_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let account = "pilot@example.org";
+        let room = "fleet@conference.example.org";
+        let store = storage::Storage::open(root.path()).unwrap();
+        store.set_joined(account, room, true).unwrap();
+        store
+            .set_joined(account, "old@conference.example.org", true)
+            .unwrap();
+        store
+            .set_joined(account, "old@conference.example.org", false)
+            .unwrap();
+        store
+            .set_joined("other@example.org", "private@conference.example.org", true)
+            .unwrap();
+        for i in 0..205 {
+            store
+                .append(
+                    account,
+                    room,
+                    &("12:00".into(), Some("Pilot".into()), i.to_string()),
+                )
+                .unwrap();
+        }
+        store
+            .append(
+                "other@example.org",
+                room,
+                &("12:00".into(), None, "other account".into()),
+            )
+            .unwrap();
+        drop(store);
+        let (commands, mut queue) = tokio::sync::mpsc::channel(32);
+        let (_, updates) = tokio::sync::mpsc::channel(32);
+        let mut app = App {
+            account: account.into(),
+            nick: "Pilot".into(),
+            session: Some(Session { commands, updates }),
+            storage: Some(storage::Storage::open(root.path()).unwrap()),
+            ..Default::default()
+        };
+        app.update_event(Update::Online);
+        assert!(
+            matches!(queue.try_recv(), Ok(Command::Join(full, Some(_))) if full.as_str() == "fleet@conference.example.org/Pilot")
+        );
+        assert!(queue.try_recv().is_err());
+        assert_eq!(app.chats.len(), 1);
+        assert_eq!(app.chats[0].lines.len(), 200);
+        assert_eq!(app.chats[0].lines.front().unwrap().2, "5");
+        assert_eq!(app.chats[0].lines.back().unwrap().2, "204");
+        assert!(!app.chats[0].ready);
+    }
     #[test]
     fn settings_text_rasterizes_at_the_current_monitor_scale() {
         let ctx = egui::Context::default();

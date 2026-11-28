@@ -24,6 +24,14 @@ Gewnabber discovers the server using DNS and connects with STARTTLS and certific
 - Open **Settings** to choose **Light** or **Dark** and decide whether to show joins and parts. Joins and parts start hidden. Preferences are saved on your device.
 - On Windows, closing the window keeps Gewnabber connected in the notification area by the clock. Click its icon to reopen it, or right-click and select **Quit Gewnabber** to exit.
 
+## Pick up where you left off
+
+**Sign in automatically on this device** is enabled by default. After your first successful sign-in, Gewnabber saves the login in Windows Credential Manager, macOS Keychain, or the Linux desktop's Secret Service. **Sign out** removes the saved login. Leaving the checkbox clear uses manual sign-in.
+
+After sign-in, Gewnabber rejoins your saved rooms and loads the most recent 200 logged lines per room. **Leave room** removes a room from the next startup. Group conversations are archived locally in `channels.sqlite3`; direct messages and drafts stay in memory.
+
+**Settings → Channel logs** shows the log folder and lets you change it. The defaults are `%APPDATA%\Gewnabber\logs` on Windows, `~/Library/Application Support/Gewnabber/logs` on macOS, and `$XDG_CONFIG_HOME/Gewnabber/logs` (usually `~/.config/Gewnabber/logs`) on Linux. Changing folders directs new logs there. Existing archives stay in their original folder.
+
 ## Build from source
 
 Install stable Rust. Windows builds use the MSVC C++ build tools and Windows SDK. Linux requires an X11 or Wayland desktop and OpenGL drivers. macOS builds require the Xcode Command Line Tools.
@@ -39,6 +47,6 @@ cargo fmt --check
 cargo test --release --locked
 ```
 
-Gewnabber uses Rust, egui, OpenGL and tokio-xmpp. It keeps one account in memory, with up to 32 conversations and 200 messages per conversation. Credentials, drafts and history stay in memory. Sign in again after a disconnect.
+Gewnabber uses Rust, egui, OpenGL and tokio-xmpp. It keeps up to 32 open conversations and 200 lines per conversation in memory. Linux builds require the D-Bus development package (for example, `libdbus-1-dev` on Ubuntu).
 
 Distributed under [GPL-3.0-only](LICENSE).
