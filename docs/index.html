@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#132439">
   <meta name="description" content="Gewnabber is a lightweight Goonfleet Jabber client for Windows, macOS and Linux. Join fleet rooms, read channel topics and message pilots.">
+  <link rel="icon" href="icon.png" type="image/png">
   <title>Gewnabber — Jabber for Goonfleet</title>
   <style>
     :root {
@@ -29,9 +30,7 @@
     }
     nav, footer .wrap { justify-content: space-between; gap: 1rem; padding-block: 1.2rem; }
     .brand { gap: .65rem; color: var(--navy); font-size: 1.25rem; font-weight: 720; letter-spacing: -.04em; text-decoration: none; }
-    .mark { display: inline-flex; gap: 3px; width: 1.9rem; height: 1.9rem; align-items: center; justify-content: center; background: var(--blue); border-radius: .5rem; }
-    .mark i { display: block; width: 3px; height: 12px; background: white; transform: skew(-17deg); }
-    .mark i:nth-child(2) { height: 17px; translate: 0 -1px; }
+    .mark { width: 1.9rem; height: 1.9rem; }
     .links { gap: 1.5rem; }
     .links a { color: var(--muted); font-size: .95rem; font-weight: 550; text-decoration: none; }
     .links a:hover, footer a:hover { text-decoration: underline; }
@@ -80,7 +79,7 @@
 <body>
   <header>
     <nav class="wrap" aria-label="Main navigation">
-      <a class="brand" href="./"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>Gewnabber</a>
+      <a class="brand" href="./"><img class="mark" src="icon.png" width="32" height="32" alt="">Gewnabber</a>
       <div class="links"><a href="#first-room">Quick start</a><a href="https://github.com/tomengland/gewnabber">GitHub</a></div>
     </nav>
   </header>

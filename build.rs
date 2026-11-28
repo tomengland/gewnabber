@@ -1,4 +1,12 @@
 fn main() {
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=packaging/gewnabber.ico");
+        winresource::WindowsResource::new()
+            .set_icon("packaging/gewnabber.ico")
+            .compile()
+            .expect("embed the application icon");
+    }
     if std::env::var("TARGET").is_ok_and(|target| target.ends_with("windows-msvc")) {
         let manifest =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/windows.manifest");

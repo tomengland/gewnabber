@@ -1,6 +1,7 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
@@ -31,11 +32,18 @@ fn add(hwnd: HWND) -> bool {
         *slot = unit;
     }
     data.szTip = tip;
-    // The window owns its icon. Shell copies the image during NIM_ADD.
+    // LR_SHARED keeps this resource valid for the lifetime of the process.
     unsafe {
-        data.hIcon = SendMessageW(hwnd, WM_GETICON, ICON_BIG as usize, 0) as HICON;
+        data.hIcon = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            1usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        ) as HICON;
         if data.hIcon.is_null() {
-            data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            return false;
         }
         Shell_NotifyIconW(NIM_ADD, &data) != 0
     }

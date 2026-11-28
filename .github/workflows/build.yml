@@ -24,7 +24,8 @@ jobs:
         run: tar -C target/release -czf "$GITHUB_WORKSPACE/gewnabber-linux-$(uname -m).tar.gz" gewnabber
       - if: runner.os == 'macOS'
         run: |
-          mkdir -p Gewnabber.app/Contents/MacOS
+          mkdir -p Gewnabber.app/Contents/{MacOS,Resources}
+          cp packaging/gewnabber.icns Gewnabber.app/Contents/Resources/
           cp target/release/gewnabber Gewnabber.app/Contents/MacOS/
           cp packaging/Info.plist Gewnabber.app/Contents/
           plutil -lint Gewnabber.app/Contents/Info.plist

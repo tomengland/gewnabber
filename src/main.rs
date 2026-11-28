@@ -59,6 +59,7 @@ impl Chat {
 
 #[derive(Default)]
 struct App {
+    logo: Option<egui::TextureHandle>,
     account: String,
     password: String,
     host: String,
@@ -396,14 +397,8 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(12.);
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(33., 34.), egui::Sense::hover());
-            for i in 0..3 {
-                let x = rect.left() + 5. + i as f32 * 8.;
-                let y = rect.top() + 6. + (i as f32 - 1.).abs() * 4.;
-                ui.painter().line_segment(
-                    [egui::pos2(x, y + 17.), egui::pos2(x + 6., y)],
-                    egui::Stroke::new(4.0_f32, ACCENT),
-                );
+            if let Some(logo) = &self.logo {
+                ui.image((logo.id(), egui::vec2(32., 32.)));
             }
             ui.label(RichText::new("Gewnabber").strong().size(21.));
         });
@@ -895,7 +890,17 @@ fn main() -> eframe::Result<()> {
                     style.spacing.button_padding = egui::vec2(8., 4.);
                 });
             }
+            let icon = app_icon();
+            let logo = cc.egui_ctx.load_texture(
+                "Gewnabber",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            );
             let app = App {
+                logo: Some(logo),
                 #[cfg(windows)]
                 notice: if tray::install(cc) {
                     String::new()
@@ -915,28 +920,8 @@ fn main() -> eframe::Result<()> {
 }
 
 fn app_icon() -> egui::IconData {
-    let mut rgba = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            let corner = (x - x.clamp(7, 24)).pow(2) + (y - y.clamp(7, 24)).pow(2);
-            let stripe = x + y / 3;
-            let mark = ((11..14).contains(&stripe) && (12..24).contains(&y))
-                || ((17..20).contains(&stripe) && (7..21).contains(&y))
-                || ((23..26).contains(&stripe) && (9..24).contains(&y));
-            rgba.extend_from_slice(&if corner > 49 {
-                [0, 0, 0, 0]
-            } else if mark {
-                [255, 255, 255, 255]
-            } else {
-                ACCENT.to_array()
-            });
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: 32,
-        height: 32,
-    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../docs/icon.png"))
+        .expect("valid bundled application icon")
 }
 
 #[cfg(test)]
