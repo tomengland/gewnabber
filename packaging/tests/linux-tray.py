@@ -1,4 +1,5 @@
 """Exercise the shipped X11 binary against an isolated StatusNotifier host."""
+import json
 import os
 import subprocess
 import sys
@@ -69,7 +70,30 @@ with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
                 def click(label):
                     menu.Event(entries[label], "clicked", dbus.String("", variant_level=1), dbus.UInt32(0))
 
-                if "--wayland" in sys.argv:
+                if "--native-close" in sys.argv:
+                    def native_window():
+                        tree = json.loads(subprocess.check_output(["swaymsg", "-r", "-t", "get_tree"]))
+                        pending = [tree]
+                        while pending:
+                            node = pending.pop()
+                            if node.get("app_id") == "gewnabber" and node.get("pid") == app.pid:
+                                return node["id"]
+                            pending.extend(node.get("nodes", []) + node.get("floating_nodes", []))
+
+                    def close_native():
+                        window = wait_for(native_window)
+                        subprocess.run(["swaymsg", f"[con_id={window}]", "kill"], check=True)
+                        wait_for(lambda: not native_window())
+                        assert app.poll() is None
+
+                    close_native()
+                    click("Open Gewnabber")
+                    close_native()
+                    obj.Activate(0, 0, dbus_interface="org.kde.StatusNotifierItem")
+                    close_native()
+                    subprocess.run([binary], env=app_env, check=True, timeout=5)
+                    close_native()
+                elif "--wayland" in sys.argv:
                     # Exercise the native surface activation path without an X server.
                     click("Open Gewnabber")
                     subprocess.run([binary], env=app_env, check=True, timeout=5)

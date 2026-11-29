@@ -55,6 +55,39 @@ mod platform {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::Arc;
 
+    // A native Wayland toplevel can be closed and mapped again without needing
+    // the compositor to grant focus to a minimized, existing surface.
+    struct WindowCycle {
+        closed_to_tray: bool,
+        open_requested: bool,
+        size: [f32; 2],
+        current: Option<egui::Context>,
+    }
+    static WINDOW: std::sync::Mutex<WindowCycle> = std::sync::Mutex::new(WindowCycle {
+        closed_to_tray: false,
+        open_requested: false,
+        size: [920., 620.],
+        current: None,
+    });
+    static OPEN: std::sync::Condvar = std::sync::Condvar::new();
+
+    pub fn window_size() -> [f32; 2] {
+        WINDOW.lock().unwrap().size
+    }
+    pub fn waiting_for_window() -> bool {
+        WINDOW.lock().unwrap().closed_to_tray
+    }
+    pub fn wait_for_open() -> bool {
+        let window = WINDOW.lock().unwrap();
+        if !window.closed_to_tray {
+            return false;
+        }
+        let mut window = OPEN.wait_while(window, |w| !w.open_requested).unwrap();
+        window.closed_to_tray = false;
+        window.open_requested = false;
+        true
+    }
+
     static HIDDEN: AtomicBool = AtomicBool::new(false);
 
     struct Indicator {
@@ -131,6 +164,7 @@ mod platform {
                 .window_handle()
                 .is_ok_and(|w| matches!(w.as_raw(), RawWindowHandle::Wayland(_)));
             if wayland {
+                WINDOW.lock().unwrap().current = Some(cc.egui_ctx.clone());
                 wayland::install(cc);
             }
             let online = Arc::new(AtomicBool::new(true));
@@ -148,21 +182,29 @@ mod platform {
                 wayland,
             }
         }
+        pub fn attach_window(&self, cc: &eframe::CreationContext<'_>) {
+            WINDOW.lock().unwrap().current = Some(cc.egui_ctx.clone());
+            wayland::install(cc);
+        }
         pub fn close_window(&self, ctx: &egui::Context) {
             if QUITTING.load(Ordering::Acquire) {
                 return;
             }
+            let hosted = self.online.load(Ordering::Acquire)
+                && self.indicator.as_ref().is_some_and(|h| !h.is_closed());
+            if self.wayland && hosted {
+                let size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size().into()));
+                let mut window = WINDOW.lock().unwrap();
+                if let Some(size) = size {
+                    window.size = size;
+                }
+                window.closed_to_tray = true;
+                HIDDEN.store(true, Ordering::Release);
+                return;
+            }
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             HIDDEN.store(true, Ordering::Release);
-            // Wayland controls mapping and minimization. Keep a task-switcher entry
-            // there, and on X11 desktops without a notification-area host.
-            if self.wayland
-                || self
-                    .indicator
-                    .as_ref()
-                    .is_none_or(|handle| handle.is_closed())
-                || !self.online.load(Ordering::Acquire)
-            {
+            if !hosted {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -176,6 +218,16 @@ mod platform {
     }
     pub fn restore(ctx: &egui::Context) {
         HIDDEN.store(false, Ordering::Release);
+        let current = {
+            let mut window = WINDOW.lock().unwrap();
+            if window.closed_to_tray {
+                window.open_requested = true;
+                OPEN.notify_one();
+                return;
+            }
+            window.current.clone()
+        };
+        let ctx = current.as_ref().unwrap_or(ctx);
         wayland::activate(ksni::current_xdg_activation_token());
         for cmd in [
             ViewportCommand::Visible(true),
@@ -190,6 +242,8 @@ mod platform {
 
 pub use platform::{Tray, restore};
 
+#[cfg(target_os = "linux")]
+pub use platform::{wait_for_open, waiting_for_window, window_size};
 #[cfg(target_os = "linux")]
 pub use wayland::remove as remove_wayland;
 
