@@ -8,6 +8,20 @@ Gewnabber is a lightweight desktop Jabber client for Goonfleet, inspired by XMPB
 
 *Example conversation with fictional pilots. Select the image to view it at full resolution.*
 
+## Install on Ubuntu
+
+For an amd64 Ubuntu Desktop VM, add the Gewnabber archive key and APT source once:
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://tomengland.github.io/gewnabber/gewnabber-archive-keyring.asc -o /etc/apt/keyrings/gewnabber.asc
+sudo curl -fsSL https://tomengland.github.io/gewnabber/gewnabber.sources -o /etc/apt/sources.list.d/gewnabber.sources
+sudo apt update
+sudo apt install gewnabber
+```
+
+Launch **Gewnabber** from Applications or run `gewnabber` in a desktop terminal. Future releases arrive through normal APT upgrades. The archive key fingerprint is `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. For a one-time installation, download the amd64 `.deb` from Releases and run `sudo apt install ./gewnabber_0.4.0_amd64.deb` from the download directory.
+
 ## Join your first room
 
 1. Download the release asset for your operating system, unpack it, and open Gewnabber.

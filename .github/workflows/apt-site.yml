@@ -1,0 +1,107 @@
+name: Publish site and APT repository
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Ubuntu package]
+    types: [completed]
+  push:
+    branches: [main]
+    paths: ['docs/**']
+permissions: {}
+concurrency:
+  group: gewnabber-pages
+  cancel-in-progress: false
+
+jobs:
+  repository:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Prepare repository and site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apt-utils
+          cp -R docs site
+          repo=site/apt
+          pool=pool/main/g/gewnabber
+          dist=dists/stable
+          index=$dist/main/binary-amd64
+          mkdir -p "$repo/$pool" "$repo/$index"
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          filename="gewnabber_${tag#v}_amd64.deb"
+          gh release download "$tag" --pattern "$filename" --dir "$repo/$pool"
+          digest=$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$filename\") | .digest")
+          echo "${digest#sha256:}  $repo/$pool/$filename" | sha256sum --check
+          cd "$repo"
+          apt-ftparchive packages pool > "$index/Packages"
+          gzip -n -c "$index/Packages" > "$index/Packages.gz"
+          apt-ftparchive -o APT::FTPArchive::Release::Origin=Gewnabber \
+            -o APT::FTPArchive::Release::Label=Gewnabber \
+            -o APT::FTPArchive::Release::Suite=stable \
+            -o APT::FTPArchive::Release::Codename=stable \
+            -o APT::FTPArchive::Release::Architectures=amd64 \
+            -o APT::FTPArchive::Release::Components=main release "$dist" > "$RUNNER_TEMP/Release"
+          mv "$RUNNER_TEMP/Release" "$dist/Release"
+      - name: Sign metadata and verify with the published public key
+        env:
+          SIGNING_SUBKEY: ${{ secrets.APT_SIGNING_SUBKEY }}
+        run: |
+          export GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$SIGNING_SUBKEY" | gpg --batch --import
+          unset SIGNING_SUBKEY
+          key=$(gpg --show-keys --with-colons docs/gewnabber-archive-keyring.asc | awk -F: '$1=="fpr"{print $10;exit}')
+          cd site/apt/dists/stable
+          gpg --batch --local-user "$key" --digest-algo SHA256 --clearsign -o InRelease Release
+          gpg --batch --local-user "$key" --digest-algo SHA256 --armor --detach-sign -o Release.gpg Release
+          gpg --dearmor < "$GITHUB_WORKSPACE/docs/gewnabber-archive-keyring.asc" > "$RUNNER_TEMP/public.gpg"
+          gpgv --keyring "$RUNNER_TEMP/public.gpg" InRelease
+      - name: Test installing by package name
+        run: |
+          python3 -m http.server 8765 --directory site --bind 127.0.0.1 > "$RUNNER_TEMP/http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:8765/apt/dists/stable/InRelease > /dev/null
+          sudo install -Dm644 docs/gewnabber-archive-keyring.asc /etc/apt/keyrings/gewnabber.asc
+          sed 's|https://tomengland.github.io/gewnabber|http://127.0.0.1:8765|' docs/gewnabber.sources | sudo tee /etc/apt/sources.list.d/gewnabber.sources >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y gewnabber
+          dpkg-query -W gewnabber
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: repository
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: pages
+      - name: Install from the public repository
+        env:
+          SITE: ${{ steps.pages.outputs.page_url }}
+        run: |
+          base=${SITE%/}
+          curl --retry 8 --retry-all-errors -fsSL "$base/apt/dists/stable/InRelease" -o /dev/null
+          curl -fsSL "$base/gewnabber-archive-keyring.asc" -o key.asc
+          fingerprint=$(gpg --show-keys --with-colons key.asc | awk -F: '$1=="fpr"{print $10;exit}')
+          test "$fingerprint" = 88297F6B0356C681EBD933ACEED3EC8B119A1EAB
+          sudo install -Dm644 key.asc /etc/apt/keyrings/gewnabber.asc
+          curl -fsSL "$base/gewnabber.sources" | sudo tee /etc/apt/sources.list.d/gewnabber.sources >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y gewnabber
+          dpkg-query -W gewnabber
