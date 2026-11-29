@@ -29,6 +29,7 @@ pub enum LineSource {
     Private,
     Room,
     LiveOccupant,
+    RoomHistory,
 }
 
 pub enum Update {
@@ -241,7 +242,9 @@ fn interpret(stanza: Stanza) -> Option<Update> {
                     LineSource::Private
                 } else if !room {
                     LineSource::Direct
-                } else if from.resource().is_some() && !delayed(&m) {
+                } else if delayed(&m) {
+                    LineSource::RoomHistory
+                } else if from.resource().is_some() {
                     LineSource::LiveOccupant
                 } else {
                     LineSource::Room

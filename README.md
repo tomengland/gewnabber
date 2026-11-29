@@ -41,7 +41,8 @@ Archive key fingerprint: `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. Fo
 ## Features
 
 - Inline messages with UTC timestamps, collapsible channel and member lists, and a foldable room topic.
-- Separate alerts for mentions and topic changes, plus optional foreground activation for directorbot DMs.
+- Channel counts default to username mentions. Choose new messages, mentions, or both in **Settings ? Conversation alerts**.
+- A slowly pulsing outline marks mentions and topic changes. Click the channel to clear it. Directorbot DMs can optionally bring the window forward.
 - Light and dark themes, HiDPI text, and optional join and part messages.
 - Single-instance desktop app. On Windows, close to the notification area and click the bee to reopen.
 - Optional automatic sign-in through the system credential store and automatic room rejoin.

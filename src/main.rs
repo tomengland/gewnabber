@@ -56,6 +56,16 @@ impl Chat {
         }
         self.lines.push_back(line);
     }
+    fn sidebar_label(&self, counts: ChannelCounts) -> String {
+        let mut label = self.label();
+        if self.unread > 0 && (!self.room || counts != ChannelCounts::Mentions) {
+            label.push_str(&format!("  ({})", self.unread));
+        }
+        if self.room && self.mentions > 0 && counts != ChannelCounts::Messages {
+            label.push_str(&format!("  @{}", self.mentions));
+        }
+        label
+    }
     fn label(&self) -> String {
         if let Some(nick) = self.jid.resource() {
             return format!("@{nick}");
@@ -67,6 +77,24 @@ impl Chat {
                 .node()
                 .map_or(self.jid.domain().as_str(), |n| n.as_str())
         )
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ChannelCounts {
+    #[default]
+    Mentions,
+    Messages,
+    Both,
+}
+impl ChannelCounts {
+    const OPTIONS: [Self; 3] = [Self::Mentions, Self::Messages, Self::Both];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mentions => "Username mentions only",
+            Self::Messages => "New messages only",
+            Self::Both => "Messages and mentions",
+        }
     }
 }
 
@@ -94,6 +122,7 @@ struct App {
     settings_open: bool,
     show_activity: bool,
     roster_serial: u64,
+    channel_counts: ChannelCounts,
     flash_mentions: bool,
     flash_topics: bool,
     director: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -330,10 +359,21 @@ impl App {
                 }
                 ui.separator();
                 ui.strong("Conversation alerts");
+                let previous = self.channel_counts;
+                egui::ComboBox::from_label("Channel counts")
+                    .selected_text(previous.label())
+                    .show_ui(ui, |ui| {
+                        for mode in ChannelCounts::OPTIONS {
+                            ui.selectable_value(&mut self.channel_counts, mode, mode.label());
+                        }
+                    });
+                if previous != self.channel_counts && save_preference("channel-counts", self.channel_counts.label()).is_none() {
+                    self.notice = "Could not save your channel count preference.".into();
+                }
                 let mut popup = self.director.load(std::sync::atomic::Ordering::Relaxed);
                 for (value, label, key) in [
-                    (&mut self.flash_mentions, "Flash when my name is mentioned", "flash-mentions"),
-                    (&mut self.flash_topics, "Flash when a room topic changes", "flash-topics"),
+                    (&mut self.flash_mentions, "Pulse when my name is mentioned", "flash-mentions"),
+                    (&mut self.flash_topics, "Pulse when a room topic changes", "flash-topics"),
                     (&mut popup, "Bring directorbot messages to the front", "director-popup"),
                 ] {
                     if ui.checkbox(value, label).changed() && save_preference(key, &value.to_string()).is_none() {
@@ -595,7 +635,10 @@ impl App {
             }
             Update::Line(jid, source, sender, text) => {
                 let bare = jid.to_bare();
-                let room = matches!(source, LineSource::Room | LineSource::LiveOccupant);
+                let room = matches!(
+                    source,
+                    LineSource::Room | LineSource::RoomHistory | LineSource::LiveOccupant
+                );
                 let private = source == LineSource::Private
                     || (!room
                         && jid.resource().is_some()
@@ -629,6 +672,8 @@ impl App {
                     if source == LineSource::DirectorPing {
                         self.selected = Some(i);
                     }
+                    let incoming = source != LineSource::RoomHistory
+                        && !(source == LineSource::LiveOccupant && sender == self.nick);
                     c.append(Some(sender), text);
                     if let Some(store) = &self.storage
                         && store.policy.logs(room)
@@ -640,7 +685,7 @@ impl App {
                     {
                         self.notice = format!("Could not write channel log: {err}");
                     }
-                    if self.selected != Some(i) {
+                    if incoming && self.selected != Some(i) {
                         c.unread = c.unread.saturating_add(1);
                     }
                 }
@@ -685,28 +730,20 @@ impl App {
                 .max_height((ui.available_height() - 90.).max(30.))
                 .show(ui, |ui| {
                     for (i, c) in self.chats.iter_mut().enumerate() {
-                        let mut label = c.label();
-                        if c.unread > 0 {
-                            label.push_str(&format!("  ({})", c.unread));
-                        }
-                        if c.mentions > 0 {
-                            label.push_str(&format!("  @{}", c.mentions));
-                        }
+                        let label = c.sidebar_label(self.channel_counts);
                         let response = ui
                             .add_sized(
                                 [ui.available_width(), 24.],
                                 egui::SelectableLabel::new(self.selected == Some(i), label),
                             )
                             .on_hover_text(c.jid.to_string());
-                        if (self.flash_mentions && c.mentions > 0)
-                            || (self.flash_topics && c.topic_alert)
+                        if ui.is_rect_visible(response.rect)
+                            && ((self.flash_mentions && c.mentions > 0)
+                                || (self.flash_topics && c.topic_alert))
                         {
-                            let bright = ui.input(|i| (i.time * 2.) as u64 % 2 == 0);
-                            let red = if bright {
-                                Color32::from_rgb(225, 59, 65)
-                            } else {
-                                Color32::from_rgb(151, 60, 66)
-                            };
+                            let phase = ui.input(|i| i.time) * std::f64::consts::TAU / 3.2;
+                            let alpha = (140. + 110. * phase.cos()) as u8;
+                            let red = Color32::from_rgba_unmultiplied(225, 59, 65, alpha);
                             ui.painter().rect_stroke(
                                 response.rect.shrink(1.),
                                 6.,
@@ -714,7 +751,7 @@ impl App {
                                 egui::StrokeKind::Inside,
                             );
                             ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(250));
+                                .request_repaint_after(std::time::Duration::from_millis(40));
                         }
                         if response.clicked() {
                             c.mentions = 0;
@@ -1234,6 +1271,14 @@ fn main() -> eframe::Result<()> {
             );
             let mut app = App {
                 logo: Some(logo),
+                channel_counts: preference_file("channel-counts")
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|value| {
+                        ChannelCounts::OPTIONS
+                            .into_iter()
+                            .find(|mode| mode.label() == value.trim())
+                    })
+                    .unwrap_or_default(),
                 flash_mentions: read_flag("flash-mentions", true),
                 flash_topics: read_flag("flash-topics", true),
                 director: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_flag(
@@ -1320,6 +1365,41 @@ mod tests {
         }
         app.update_event(Update::Topic(room, "new".into(), true));
         assert!(app.chats[idx].topic_alert);
+    }
+
+    #[test]
+    fn channel_badges_filter_independent_counts() {
+        let mut app = App {
+            nick: "Pilot".into(),
+            ..Default::default()
+        };
+        let room = address("fleet", "conference.example.org").unwrap();
+        let i = app.chat(room.clone(), true).unwrap();
+        for (source, sender, text) in [
+            (LineSource::RoomHistory, "Other", "Pilot?"),
+            (LineSource::LiveOccupant, "Pilot", "my echo"),
+            (LineSource::LiveOccupant, "Other", "evening"),
+            (LineSource::LiveOccupant, "Other", "@Pilot"),
+        ] {
+            app.update_event(Update::Line(
+                room.clone().into(),
+                source,
+                sender.into(),
+                text.into(),
+            ));
+        }
+        let c = &app.chats[i];
+        assert_eq!(c.sidebar_label(ChannelCounts::default()), "#fleet  @1");
+        assert_eq!(c.sidebar_label(ChannelCounts::Messages), "#fleet  (2)");
+        assert_eq!(c.sidebar_label(ChannelCounts::Both), "#fleet  (2)  @1");
+        let dm = app
+            .chat(address("other", "example.org").unwrap(), false)
+            .unwrap();
+        app.chats[dm].unread = 1;
+        assert_eq!(
+            app.chats[dm].sidebar_label(ChannelCounts::Mentions),
+            "@other  (1)"
+        );
     }
 
     #[test]
