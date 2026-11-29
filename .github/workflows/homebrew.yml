@@ -1,0 +1,68 @@
+name: Homebrew cask
+on:
+  push:
+    branches: [main]
+    paths: ['Casks/**', '.github/workflows/homebrew.yml']
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Prepare the cask for a new release
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          digest=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name == "gewnabber-macos-arm64.zip") | .digest')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          sed -i '' -E "s/^  version .*/  version \"${TAG#v}\"/; s/^  sha256 .*/  sha256 \"${digest#sha256:}\"/" Casks/gewnabber.rb
+          git -c user.name=ci -c user.email=ci@localhost commit -am "Prepare cask for $TAG" || git diff --quiet
+      - name: Install Gewnabber on Apple silicon
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew tap tomengland/gewnabber "$GITHUB_WORKSPACE"
+          brew install --cask tomengland/gewnabber/gewnabber
+          test -x /Applications/Gewnabber.app/Contents/MacOS/gewnabber
+          codesign --verify --deep --strict /Applications/Gewnabber.app
+          expected=$(awk -F'"' '/^  version / { print $2 }' Casks/gewnabber.rb)
+          test "$(plutil -extract CFBundleShortVersionString raw /Applications/Gewnabber.app/Contents/Info.plist)" = "$expected"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'release'
+        with:
+          name: verified-cask
+          path: Casks/gewnabber.rb
+  publish:
+    if: github.event_name == 'release'
+    needs: install
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-cask
+          path: Casks
+      - env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view --json tagName --jq .tagName)" = "$TAG"
+          git add Casks/gewnabber.rb
+          if ! git diff --cached --quiet; then
+            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "Update Homebrew cask to $TAG"
+            git push origin HEAD:main
+          fi

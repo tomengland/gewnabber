@@ -1,16 +1,21 @@
 # Gewnabber
 
-Gewnabber is a lightweight desktop Jabber client for Goonfleet, inspired by XMPBee. Follow fleet rooms in a compact IRC-style transcript, see who's in the room, and double-click a pilot's nick to start a private conversation.
+A lightweight, IRC-style Jabber client for Goonfleet.
 
-**[Download for Windows, macOS or Linux](https://github.com/tomengland/gewnabber/releases/latest)** · [Project site](https://tomengland.github.io/gewnabber/)
+## How to install
 
-[![Gewnabber showing an example fleet room with a channel topic, inline messages and a member list](docs/room.png)](docs/room.png)
+**Windows (x64)** — Download `gewnabber-windows-x86_64.zip`, extract it, and open `gewnabber.exe`. [Latest release](https://github.com/tomengland/gewnabber/releases/latest)
 
-*Example conversation with fictional pilots. Select the image to view it at full resolution.*
+**macOS (Apple silicon)** — Add the project’s Homebrew tap once, then install the app.
 
-## Install on Ubuntu
+```sh
+brew tap tomengland/gewnabber https://github.com/tomengland/gewnabber
+brew install --cask tomengland/gewnabber/gewnabber
+```
 
-For an amd64 Ubuntu Desktop VM, add the Gewnabber archive key and APT source once:
+Open **Gewnabber** from Applications. To upgrade, run `brew update` followed by `brew upgrade --cask tomengland/gewnabber/gewnabber`. The release ZIP is also available for manual installation. [Latest release](https://github.com/tomengland/gewnabber/releases/latest)
+
+**Ubuntu (amd64)** — Add the signed APT repository once. Future versions arrive through normal APT upgrades.
 
 ```sh
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -20,52 +25,40 @@ sudo apt update
 sudo apt install gewnabber
 ```
 
-Room mentions and topic changes can flash the conversation outline. Click the conversation to acknowledge its alerts and clear the mention count. In a room, type the first letters of a nickname and press Tab to address that person. Under Settings, enable **Bring directorbot messages to the front** to restore the window and open incoming private pings from directorbot on your account domain.
+Archive key fingerprint: `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. For a one-time installation, download the amd64 `.deb` and run `sudo apt install ./gewnabber_*_amd64.deb` in its download directory. A standalone Linux x86_64 archive is also available. [Latest release](https://github.com/tomengland/gewnabber/releases/latest)
 
-Launch **Gewnabber** from Applications or run `gewnabber` in a desktop terminal. Future releases arrive through normal APT upgrades. The archive key fingerprint is `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. For a one-time installation, download the amd64 `.deb` from Releases and run `sudo apt install ./gewnabber_0.5.0_amd64.deb` from the download directory.
+## How to use
 
-## Join your first room
+1. Sign in with your pilot name or full Jabber ID and password. A short name uses `goonfleet.com`.
+2. Open **New conversation → Room**, enter `elysium` or a full room address, and click **Join room**.
+3. Press **Enter** to send. Type part of a nick and press **Tab** to address a pilot, or double-click their name in **Members** for a private message.
+4. Click a conversation to clear its alert outline and mention count. Open **Settings** to customize alerts, appearance, and logging.
 
-1. Download the release asset for your operating system, unpack it, and open Gewnabber.
-2. Sign in with your pilot name or full Jabber ID and password. A short account name expands to `pilot@goonfleet.com`.
-3. Under **New conversation**, choose **Room**, enter a name such as `elysium`, and select **Join room**. You can also enter a full room address such as `elysium@conference.goonfleet.com`.
-4. Once the server confirms membership, type in the composer and press **Enter**. Room messages appear when the server echoes them back. Timestamps show the receipt time in UTC.
+[![Gewnabber’s light theme with the bee icon, channel topic, inline chat, mention count and member list](docs/room.png)](docs/room.png)
 
-Gewnabber discovers the server using DNS and connects with STARTTLS and certificate verification. Under **Connection options** you can set a connect hostname on port 5222 and a room nickname.
+*The screenshot shows a fictional fleet conversation.*
 
-## Make the room yours
+## Features
 
-- Click **Channels** or **Members** to collapse either sidebar. Click **Channel topic** to fold the room subject.
-- Double-click a nick in **Members** to open a private room conversation. To message someone by Jabber ID, choose **Direct message** under **New conversation**.
-- Open **Settings** to choose **Light** or **Dark** and decide whether to show joins and parts. Joins and parts start hidden. Preferences are saved on your device.
-- On Windows, closing the window keeps Gewnabber connected in the notification area by the clock. Click its icon to reopen it, or right-click and select **Quit Gewnabber** to exit.
-- Launching Gewnabber again brings your existing session back, including when its window is minimized or hidden in the Windows notification area.
+- Inline messages with UTC timestamps, collapsible channel and member lists, and a foldable room topic.
+- Separate alerts for mentions and topic changes, plus optional foreground activation for directorbot DMs.
+- Light and dark themes, HiDPI text, and optional join and part messages.
+- Single-instance desktop app. On Windows, close to the notification area and click the bee to reopen.
+- Optional automatic sign-in through the system credential store and automatic room rejoin.
+- Optional SQLite logs for rooms and private messages. Choose a folder and keep 2,000 lines, 5,000 lines, or everything per conversation.
+- Bounded scrollback of up to 200 lines and 64 KiB per buffer, across up to 32 open conversations.
 
-## Pick up where you left off
+<details>
+<summary>Build from source</summary>
 
-**Sign in automatically on this device** is enabled by default. After your first successful sign-in, Gewnabber saves the login in Windows Credential Manager, macOS Keychain, or the Linux desktop's Secret Service. **Sign out** removes the saved login. Leaving the checkbox clear uses manual sign-in.
-
-After sign-in, Gewnabber rejoins your saved rooms and loads the most recent 200 logged lines per room. **Leave room** removes a room from the next startup. Room logs are stored in `channels.sqlite3`. To also archive ordinary DMs and private room conversations, enable **Include direct and private messages**. Drafts stay in memory.
-
-**Settings → Conversation logs** lets you turn logging off, keep 2,000 or 5,000 lines per conversation, or keep everything on disk. Fresh installs default to 2,000 room lines. Existing installations retain unlimited room history until you choose a cap. Applying a cap removes older records in the current archive. Turning logging off stops both writes and history restoration and preserves the archive. You can also change the log folder. The defaults are `%APPDATA%\Gewnabber\logs` on Windows, `~/Library/Application Support/Gewnabber/logs` on macOS, and `$XDG_CONFIG_HOME/Gewnabber/logs` (usually `~/.config/Gewnabber/logs`) on Linux. Changing folders directs new logs there. Existing archives stay in their original folder.
-
-## Build from source
-
-Install stable Rust. Windows builds use the MSVC C++ build tools and Windows SDK. Linux requires an X11 or Wayland desktop and OpenGL drivers. macOS builds require the Xcode Command Line Tools.
+Install stable Rust. Windows needs the MSVC build tools and Windows SDK, macOS needs the Xcode Command Line Tools, and Linux needs OpenGL, X11 or Wayland, and D-Bus development headers.
 
 ```sh
 cargo run --release --locked
-```
-
-To check formatting and run the tests:
-
-```sh
 cargo fmt --check
 cargo test --release --locked
 ```
 
-Gewnabber uses Rust, egui, OpenGL and tokio-xmpp. It keeps up to 32 open conversations and 200 lines per conversation in memory, with a 64 KiB text-and-record budget per buffer. SQLite reads only the newest records needed for the live transcript. Linux builds require the D-Bus development package (for example, `libdbus-1-dev` on Ubuntu).
+</details>
 
-Distributed under [GPL-3.0-only](LICENSE).
-
-The bee icon is the Goonswarm Federation alliance emblem from the [EVE Online image service](https://images.evetech.net/alliances/1354830081/logo?size=512).
+Inspired by XMPBee. The bee is the Goonswarm Federation alliance emblem. [EVE Online image service](https://images.evetech.net/alliances/1354830081/logo?size=512) · [GPL-3.0-only](LICENSE)
