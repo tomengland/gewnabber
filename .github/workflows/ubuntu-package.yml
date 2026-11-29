@@ -1,0 +1,70 @@
+name: Ubuntu package
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        type: string
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Package the published Linux binary
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${TAG#v}
+          archive=gewnabber-linux-x86_64.tar.gz
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$archive"
+          digest=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$archive\") | .digest")
+          echo "${digest#sha256:}  $archive" | sha256sum --check
+          tar -xzf "$archive" gewnabber
+          install -Dm755 gewnabber pkg/usr/bin/gewnabber
+          install -Dm644 docs/icon.png pkg/usr/share/icons/hicolor/128x128/apps/gewnabber.png
+          install -Dm644 LICENSE pkg/usr/share/doc/gewnabber/copyright
+          mkdir -p pkg/usr/share/applications pkg/DEBIAN debian
+          cat > pkg/usr/share/applications/gewnabber.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Gewnabber
+          Comment=Room-first Jabber client for Goonfleet
+          Exec=gewnabber
+          Icon=gewnabber
+          Categories=Network;InstantMessaging;
+          Terminal=false
+          EOF
+          touch debian/control
+          dependencies=$(dpkg-shlibdeps -O -e./gewnabber)
+          cat > pkg/DEBIAN/control <<EOF
+          Package: gewnabber
+          Version: $version
+          Architecture: amd64
+          Maintainer: Gewnabber project <tomengland@users.noreply.github.com>
+          Section: net
+          Priority: optional
+          Depends: ${dependencies#shlibs:Depends=}, libegl1, libgl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6
+          Homepage: https://tomengland.github.io/gewnabber/
+          Description: Room-first desktop Jabber client for Goonfleet
+          EOF
+          dpkg-deb --root-owner-group --build pkg "gewnabber_${version}_amd64.deb"
+      - name: Verify APT installation and publish
+        run: |
+          package="gewnabber_${TAG#v}_amd64.deb"
+          sudo apt-get update
+          sudo apt-get install -y "./$package"
+          test "$(dpkg-query -W -f='${Version}' gewnabber)" = "${TAG#v}"
+          cmp gewnabber /usr/bin/gewnabber
+          test -f /usr/share/applications/gewnabber.desktop
+          gh release upload "$TAG" "$package" --repo "$GITHUB_REPOSITORY"
