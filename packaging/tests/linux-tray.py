@@ -52,10 +52,11 @@ def window_id():
     return int(result.stdout.splitlines()[0]) if result.stdout else None
 
 
+app_env = {**os.environ, "XDG_CONFIG_HOME": os.environ["RUNNER_TEMP"]}
 with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
     try:
         wait_for(lambda: bus.name_has_owner(WATCHER))
-        with subprocess.Popen([binary], env={**os.environ, "XDG_CONFIG_HOME": os.environ["RUNNER_TEMP"]}) as app:
+        with subprocess.Popen([binary], env=app_env) as app:
             try:
                 name = wait_for(lambda: next((n for n in bus.list_names()
                                     if n.startswith(f"org.kde.StatusNotifierItem-{app.pid}-")), None))
@@ -71,7 +72,7 @@ with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
                 if "--wayland" in sys.argv:
                     # Exercise the native surface activation path without an X server.
                     click("Open Gewnabber")
-                    subprocess.run([binary], check=True, timeout=5)
+                    subprocess.run([binary], env=app_env, check=True, timeout=5)
                     assert app.poll() is None
                 else:
                     xid = wait_for(window_id)
@@ -91,7 +92,7 @@ with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
                     click("Open Gewnabber")
                     assert wait_for(window_id) == xid
                     close_window()
-                    subprocess.run([binary], check=True, timeout=5)
+                    subprocess.run([binary], env=app_env, check=True, timeout=5)
                     assert wait_for(window_id) == xid
                     close_window()
                 click("Quit Gewnabber")
