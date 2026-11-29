@@ -58,6 +58,7 @@ mod platform {
     static HIDDEN: AtomicBool = AtomicBool::new(false);
 
     struct Indicator {
+        wayland: bool,
         ctx: egui::Context,
         online: Arc<AtomicBool>,
     }
@@ -94,7 +95,14 @@ mod platform {
                 ksni::MenuItem::Separator,
                 StandardItem {
                     label: "Quit Gewnabber".into(),
-                    activate: Box::new(|s: &mut Self| quit(&s.ctx)),
+                    activate: Box::new(|s: &mut Self| {
+                        // A compositor may withhold frames and activation indefinitely.
+                        // Explicit tray Quit must still exit a minimized Wayland client.
+                        if s.wayland && HIDDEN.load(Ordering::Acquire) {
+                            std::process::exit(0);
+                        }
+                        quit(&s.ctx);
+                    }),
                     ..Default::default()
                 }
                 .into(),
@@ -112,7 +120,7 @@ mod platform {
         }
     }
     pub struct Tray {
-        _indicator: Option<ksni::blocking::Handle<Indicator>>,
+        indicator: Option<ksni::blocking::Handle<Indicator>>,
         online: Arc<AtomicBool>,
         wayland: bool,
     }
@@ -126,6 +134,7 @@ mod platform {
             }
             let online = Arc::new(AtomicBool::new(true));
             let indicator = Indicator {
+                wayland,
                 ctx: cc.egui_ctx.clone(),
                 online: online.clone(),
             }
@@ -133,7 +142,7 @@ mod platform {
             .spawn()
             .ok();
             Self {
-                _indicator: indicator,
+                indicator,
                 online,
                 wayland,
             }
@@ -149,7 +158,13 @@ mod platform {
             HIDDEN.store(true, Ordering::Release);
             // Wayland controls mapping and minimization. Keep a task-switcher entry
             // there, and on X11 desktops without a notification-area host.
-            if self.wayland || self._indicator.is_none() || !self.online.load(Ordering::Acquire) {
+            if self.wayland
+                || self
+                    .indicator
+                    .as_ref()
+                    .is_none_or(|handle| handle.is_closed())
+                || !self.online.load(Ordering::Acquire)
+            {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
