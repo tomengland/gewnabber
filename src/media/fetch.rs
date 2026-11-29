@@ -113,11 +113,28 @@ pub fn load(link: &str, gif: bool) -> Option<Preview> {
         if gif || !matches!(mime.as_str(), "text/html" | "application/xhtml+xml") {
             return None;
         }
-        reader.take(48 * 1024).read_to_end(&mut data).ok()?;
-        return card(&String::from_utf8_lossy(&data));
+        return read_card(reader, data);
     }
     None
 }
+fn read_card(mut reader: impl Read, mut data: Vec<u8>) -> Option<Preview> {
+    for limit in [48 * 1024, 192 * 1024, 512 * 1024] {
+        let remaining = limit - data.len();
+        let read = reader
+            .by_ref()
+            .take(remaining as u64)
+            .read_to_end(&mut data)
+            .ok()?;
+        if let Some(preview) = card(&String::from_utf8_lossy(&data)) {
+            return Some(preview);
+        }
+        if read < remaining {
+            break;
+        }
+    }
+    None
+}
+
 fn clean(s: &str, limit: usize) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -158,6 +175,33 @@ fn card(html: &str) -> Option<Preview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_title_with_bounded_download() {
+        for (offset, expected) in [(250_000, true), (525_000, false)] {
+            let html = format!(
+                "<html><head><!--{}--><title>Fleet news</title>",
+                " ".repeat(offset)
+            );
+            let mut input = std::io::Cursor::new(html.as_bytes());
+            let result = read_card(&mut input, Vec::new());
+            assert_eq!(
+                matches!(result, Some(Preview::Card(t, _)) if t == "Fleet news"),
+                expected
+            );
+            assert!(input.position() <= 512 * 1024);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual network diagnostic with GEWNABBER_TEST_URL"]
+    fn check_live_card() {
+        let url = std::env::var("GEWNABBER_TEST_URL").unwrap();
+        let Some(Preview::Card(title, _)) = load(&url, false) else {
+            panic!("No card returned");
+        };
+        println!("{title}");
+    }
+
     #[test]
     fn preview_destinations_and_metadata() {
         for address in [
