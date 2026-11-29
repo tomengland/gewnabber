@@ -1,6 +1,6 @@
 cask "gewnabber" do
-  version "0.7.2"
-  sha256 "171487beb31162d12f81c3dc9f5c210a0238cf317e0a19fecfb621317347852a"
+  version "0.7.3"
+  sha256 "fa8c056fc2a5d320385b8be8947cc3cee5eb2e7b8d5ed064c106fa9ae834ebab"
 
   url "https://github.com/tomengland/gewnabber/releases/download/v#{version}/gewnabber-macos-arm64.zip"
   name "Gewnabber"
