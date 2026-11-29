@@ -2,6 +2,7 @@
 #[cfg(unix)]
 mod desktop;
 mod instance;
+mod media;
 mod network;
 mod storage;
 #[cfg(windows)]
@@ -126,6 +127,7 @@ struct App {
     settings_open: bool,
     show_activity: bool,
     roster_serial: u64,
+    media: media::Media,
     channel_counts: ChannelCounts,
     flash_mentions: bool,
     flash_topics: bool,
@@ -362,6 +364,8 @@ impl App {
                     });
                 }
                 ui.separator();
+                self.media.settings(ui, &mut self.notice);
+                ui.separator();
                 ui.strong("Conversation alerts");
                 let previous = self.channel_counts;
                 egui::ComboBox::from_label("Channel counts")
@@ -417,6 +421,7 @@ impl App {
         self.account = jid.to_string();
         self.notice.clear();
         self.chats.clear();
+        self.media.clear();
         self.selected = None;
         self.session = Some(network::start(
             jid,
@@ -788,6 +793,7 @@ impl App {
                     self.notice = format!("Could not remove saved sign-in: {err}");
                 }
                 self.chats.clear();
+                self.media.clear();
                 self.selected = None;
             }
             if self.online {
@@ -1029,6 +1035,7 @@ impl App {
                             }
                             ui.add(egui::Label::new(line).wrap())
                                 .on_hover_text(format!("{time} UTC"));
+                            self.media.line(ui, body);
                         }
                     });
             });
@@ -1078,6 +1085,11 @@ impl eframe::App for App {
             tray.close_window(ctx);
         }
         self.drain_updates(ctx);
+        let room = self
+            .selected
+            .and_then(|i| self.chats.get(i))
+            .map(|c| c.jid.as_str());
+        self.media.begin(ctx, room);
         {
             egui::TopBottomPanel::top("buffer controls")
                 .frame(
@@ -1203,6 +1215,7 @@ impl eframe::App for App {
                     ui.label("Join a room or enter a pilot's Jabber ID in the sidebar.");
                 }
             });
+        self.media.finish(ctx);
         self.settings(ctx);
     }
 }
@@ -1292,6 +1305,7 @@ fn main() -> eframe::Result<()> {
                 #[cfg(unix)]
                 desktop: Some(desktop::Tray::install(cc)),
                 logo: Some(logo),
+                media: media::Media::saved(),
                 channel_counts: preference_file("channel-counts")
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .and_then(|value| {

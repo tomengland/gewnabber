@@ -40,6 +40,8 @@ Archive key fingerprint: `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. Fo
 
 ## Features
 
+- Inline GIFs and compact link cards with a title, destination domain, and description. Choose **Automatic**, **Click to load**, or **Off** separately for each in Settings. Loading a preview contacts the destination. Only visible previews load automatically. One GIF plays at a time, and chat logs store the original message and URL.
+
 - Inline messages with UTC timestamps, collapsible channel and member lists, and a foldable room topic.
 - Channel counts default to username mentions. Choose new messages, mentions, or both in **Settings ? Conversation alerts**.
 - A slowly pulsing outline marks mentions and topic changes. Click the channel to clear it. Enable **Bring directorbot messages to the front** to reopen the app directly to a new directorbot DM. On Wayland the compositor decides whether to grant focus.

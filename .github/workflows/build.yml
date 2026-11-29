@@ -21,6 +21,11 @@ jobs:
       - name: Check X11 close, tray reopen, second launch and quit
         if: runner.os == 'Linux'
         run: dbus-run-session -- xvfb-run -a /usr/bin/python3 packaging/tests/linux-tray.py
+      - name: Measure Linux preview working set
+        if: runner.os == 'Linux'
+        run: |
+          test_bin=$(cargo +stable test --release --locked --no-run --message-format=json | jq -r 'select(.reason=="compiler-artifact" and .profile.test and .executable != null) | .executable')
+          dbus-run-session -- xvfb-run -a /usr/bin/time -f 'Peak preview RSS: %M KiB' "$test_bin" --ignored --exact media::profile::native_preview_memory --nocapture
       - name: Check native Wayland activation and tray quit
         if: runner.os == 'Linux'
         run: |
