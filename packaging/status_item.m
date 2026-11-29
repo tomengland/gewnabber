@@ -37,7 +37,10 @@ void gewnabber_install_status(NSView *view, const unsigned char *png, size_t len
     statusItem.menu = menu;
 }
 
-void gewnabber_hide(void) { [NSApp hide:nil]; }
+void gewnabber_hide(void) {
+    [chatWindow orderOut:nil];
+    [NSApp hide:nil];
+}
 
 // The network and single-instance listeners can call this while the app is hidden.
 void gewnabber_restore(void) { dispatch_async(dispatch_get_main_queue(), ^{ presentWindow(); }); }

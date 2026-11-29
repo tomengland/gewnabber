@@ -55,10 +55,11 @@ mod platform {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::Arc;
 
+    static HIDDEN: AtomicBool = AtomicBool::new(false);
+
     struct Indicator {
         ctx: egui::Context,
         online: Arc<AtomicBool>,
-        hidden: Arc<AtomicBool>,
     }
     impl ksni::Tray for Indicator {
         fn id(&self) -> String {
@@ -104,7 +105,7 @@ mod platform {
         }
         fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
             self.online.store(false, Ordering::Release);
-            if self.hidden.swap(false, Ordering::AcqRel) {
+            if HIDDEN.swap(false, Ordering::AcqRel) {
                 restore(&self.ctx);
             }
             true
@@ -113,7 +114,6 @@ mod platform {
     pub struct Tray {
         _indicator: Option<ksni::blocking::Handle<Indicator>>,
         online: Arc<AtomicBool>,
-        hidden: Arc<AtomicBool>,
         wayland: bool,
     }
     impl Tray {
@@ -125,11 +125,9 @@ mod platform {
                 wayland::install(cc);
             }
             let online = Arc::new(AtomicBool::new(true));
-            let hidden = Arc::new(AtomicBool::new(false));
             let indicator = Indicator {
                 ctx: cc.egui_ctx.clone(),
                 online: online.clone(),
-                hidden: hidden.clone(),
             }
             .assume_sni_available(true)
             .spawn()
@@ -137,7 +135,6 @@ mod platform {
             Self {
                 _indicator: indicator,
                 online,
-                hidden,
                 wayland,
             }
         }
@@ -149,7 +146,7 @@ mod platform {
                 return;
             }
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hidden.store(true, Ordering::Release);
+            HIDDEN.store(true, Ordering::Release);
             // Wayland controls mapping and minimization. Keep a task-switcher entry
             // there, and on X11 desktops without a notification-area host.
             if self.wayland || self._indicator.is_none() || !self.online.load(Ordering::Acquire) {
@@ -165,6 +162,7 @@ mod platform {
         }
     }
     pub fn restore(ctx: &egui::Context) {
+        HIDDEN.store(false, Ordering::Release);
         wayland::activate(ksni::current_xdg_activation_token());
         for cmd in [
             ViewportCommand::Visible(true),
@@ -183,7 +181,10 @@ pub use platform::{Tray, restore};
 // Drain XMPP events independently so a busy room cannot fill the bounded
 // queue and block the network worker before the next directorbot ping.
 #[cfg(target_os = "linux")]
-pub fn wayland_app(app: crate::App, ctx: &egui::Context) -> std::io::Result<impl eframe::App> {
+pub fn wayland_app(
+    app: crate::App,
+    ctx: &egui::Context,
+) -> std::io::Result<impl eframe::App + use<>> {
     use std::sync::{Arc, Mutex, mpsc::sync_channel};
     struct Shared(Arc<Mutex<crate::App>>, egui::Context);
     impl Drop for Shared {
@@ -194,6 +195,10 @@ pub fn wayland_app(app: crate::App, ctx: &egui::Context) -> std::io::Result<impl
         }
     }
     impl eframe::App for Shared {
+        fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+            wayland::remove();
+        }
+
         fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
             self.0.lock().unwrap().update(ctx, frame);
         }

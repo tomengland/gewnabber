@@ -14,13 +14,28 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev xvfb xdotool python3-xlib python3-dbus python3-gi
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev xvfb weston xdotool python3-xlib python3-dbus python3-gi
       - run: cargo +stable fmt --check
       - run: cargo +stable test --release --locked
       - run: cargo +stable build --release --locked
       - name: Check X11 close, tray reopen, second launch and quit
         if: runner.os == 'Linux'
         run: dbus-run-session -- xvfb-run -a /usr/bin/python3 packaging/tests/linux-tray.py
+      - name: Check native Wayland activation and tray quit
+        if: runner.os == 'Linux'
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          export WAYLAND_DISPLAY=gewnabber-test
+          unset DISPLAY
+          weston --backend=headless --socket="$WAYLAND_DISPLAY" > "$RUNNER_TEMP/weston.log" 2>&1 &
+          compositor=$!
+          trap 'kill "$compositor" 2>/dev/null || true' EXIT
+          for i in $(seq 1 100); do
+            test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break
+            sleep .1
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
+          dbus-run-session -- /usr/bin/python3 packaging/tests/linux-tray.py --wayland
       - name: Check menu-bar activation and background restore
         if: runner.os == 'macOS'
         run: |

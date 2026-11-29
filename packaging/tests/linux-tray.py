@@ -57,7 +57,6 @@ with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
         wait_for(lambda: bus.name_has_owner(WATCHER))
         with subprocess.Popen([binary], env={**os.environ, "XDG_CONFIG_HOME": os.environ["RUNNER_TEMP"]}) as app:
             try:
-                xid = wait_for(window_id)
                 name = wait_for(lambda: next((n for n in bus.list_names()
                                     if n.startswith(f"org.kde.StatusNotifierItem-{app.pid}-")), None))
                 obj = bus.get_object(name, "/StatusNotifierItem")
@@ -66,28 +65,35 @@ with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
                 menu = dbus.Interface(bus.get_object(name, "/MenuBar"), "com.canonical.dbusmenu")
                 _, layout = menu.GetLayout(0, -1, ["label"])
                 entries = {props.get("label"): item for item, props, _ in layout[2]}
-                xserver = display.Display()
-                window = xserver.create_resource_object("window", xid)
-
-                def close_window():
-                    event = protocol.event.ClientMessage(window=window,
-                        client_type=xserver.intern_atom("WM_PROTOCOLS"),
-                        data=(32, [xserver.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]))
-                    window.send_event(event)
-                    xserver.flush()
-                    wait_for(lambda: window.get_attributes().map_state != X.IsViewable)
-                    assert app.poll() is None
-
                 def click(label):
                     menu.Event(entries[label], "clicked", dbus.String("", variant_level=1), dbus.UInt32(0))
 
-                close_window()
-                click("Open Gewnabber")
-                assert wait_for(window_id) == xid
-                close_window()
-                subprocess.run([binary], check=True, timeout=5)
-                assert wait_for(window_id) == xid
-                close_window()
+                if "--wayland" in sys.argv:
+                    # Exercise the native surface activation path without an X server.
+                    click("Open Gewnabber")
+                    subprocess.run([binary], check=True, timeout=5)
+                    assert app.poll() is None
+                else:
+                    xid = wait_for(window_id)
+                    xserver = display.Display()
+                    window = xserver.create_resource_object("window", xid)
+
+                    def close_window():
+                        event = protocol.event.ClientMessage(window=window,
+                            client_type=xserver.intern_atom("WM_PROTOCOLS"),
+                            data=(32, [xserver.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]))
+                        window.send_event(event)
+                        xserver.flush()
+                        wait_for(lambda: window.get_attributes().map_state != X.IsViewable)
+                        assert app.poll() is None
+
+                    close_window()
+                    click("Open Gewnabber")
+                    assert wait_for(window_id) == xid
+                    close_window()
+                    subprocess.run([binary], check=True, timeout=5)
+                    assert wait_for(window_id) == xid
+                    close_window()
                 click("Quit Gewnabber")
                 assert app.wait(timeout=10) == 0
             finally:

@@ -15,16 +15,16 @@ int main(void) {
         assert([statusItem.menu.itemArray.lastObject action] == @selector(terminate:));
         assert([statusItem.menu.itemArray.lastObject target] == NSApp);
         gewnabber_hide();
-        assert(NSApp.hidden);
+        assert(!window.visible);
         [statusItem.menu performActionForItemAtIndex:0];
-        assert(!NSApp.hidden && window.visible);
+        assert(window.visible);
         gewnabber_hide();
         // The directorbot listener requests activation from a background thread.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ gewnabber_restore(); });
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
-        while (NSApp.hidden && deadline.timeIntervalSinceNow > 0) {
+        while (!window.visible && deadline.timeIntervalSinceNow > 0) {
             [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
         }
-        assert(!NSApp.hidden && window.visible);
+        assert(window.visible);
     }
 }

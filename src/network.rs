@@ -164,13 +164,8 @@ async fn run(
                     {
                         feed.post(Update::Topic(from.to_bare(), subject.chars().take(4096).collect(), !delayed(m))).await;
                     }
-                    let activate = matches!(&stanza, Stanza::Message(m)
-                        if matches!(m.type_, MessageType::Chat | MessageType::Normal)
-                        && !delayed(m) && m.from.as_ref().is_some_and(|j| j.to_bare().as_str() == bot))
-                        && director.load(std::sync::atomic::Ordering::Relaxed);
-                    if let Some(mut update) = interpret(stanza) {
-                        if activate && let Update::Line(_, source @ LineSource::Direct, _, _) = &mut update {
-                            *source = LineSource::DirectorPing;
+                    if let Some(update) = incoming(stanza, bot, director.load(std::sync::atomic::Ordering::Relaxed)) {
+                        if matches!(update, Update::Line(_, LineSource::DirectorPing, _, _)) {
                             #[cfg(windows)]
                             crate::instance::restore_primary();
                             #[cfg(unix)]
@@ -182,6 +177,18 @@ async fn run(
             }
         }
     }
+}
+
+fn incoming(stanza: Stanza, bot: &str, popup: bool) -> Option<Update> {
+    let activate = popup
+        && matches!(&stanza, Stanza::Message(m)
+        if matches!(m.type_, MessageType::Chat | MessageType::Normal)
+        && !delayed(m) && m.from.as_ref().is_some_and(|j| j.to_bare().as_str() == bot));
+    let mut update = interpret(stanza)?;
+    if activate && let Update::Line(_, source @ LineSource::Direct, _, _) = &mut update {
+        *source = LineSource::DirectorPing;
+    }
+    Some(update)
 }
 
 fn delayed(m: &Message) -> bool {
@@ -278,6 +285,30 @@ fn interpret(stanza: Stanza) -> Option<Update> {
 mod tests {
     use super::*;
     use tokio_xmpp::parsers::muc::{MucUser, user::Status};
+    #[test]
+    fn popup_only_for_new_direct_messages_from_the_configured_bot() {
+        let bot = "directorbot@example.org";
+        let mut message = Message::chat(None).with_body(String::new().into(), "ping".into());
+        message.from = Some("directorbot@example.org/bridge".parse().unwrap());
+        let opens = |m: Message, enabled| {
+            matches!(
+                incoming(m.into(), bot, enabled),
+                Some(Update::Line(_, LineSource::DirectorPing, _, _))
+            )
+        };
+        assert!(opens(message.clone(), true));
+        assert!(!opens(message.clone(), false));
+        assert!(!opens(message.clone().with_payload(MucUser::new()), true));
+        let mut old = message.clone();
+        old.payloads
+            .push("<delay xmlns='urn:xmpp:delay'/>".parse().unwrap());
+        assert!(!opens(old, true));
+        message.type_ = MessageType::Groupchat;
+        assert!(!opens(message.clone(), true));
+        message.type_ = MessageType::Chat;
+        message.from = Some("directorbot@other.example".parse().unwrap());
+        assert!(!opens(message, true));
+    }
     #[test]
     fn only_self_presence_confirms_room_membership() {
         let occupant: FullJid = "fleet@conference.example.org/Pilot".parse().unwrap();
