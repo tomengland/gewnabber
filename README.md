@@ -29,9 +29,9 @@ Gewnabber discovers the server using DNS and connects with STARTTLS and certific
 
 **Sign in automatically on this device** is enabled by default. After your first successful sign-in, Gewnabber saves the login in Windows Credential Manager, macOS Keychain, or the Linux desktop's Secret Service. **Sign out** removes the saved login. Leaving the checkbox clear uses manual sign-in.
 
-After sign-in, Gewnabber rejoins your saved rooms and loads the most recent 200 logged lines per room. **Leave room** removes a room from the next startup. Group conversations are archived locally in `channels.sqlite3`; direct messages and drafts stay in memory.
+After sign-in, Gewnabber rejoins your saved rooms and loads the most recent 200 logged lines per room. **Leave room** removes a room from the next startup. Room logs are stored in `channels.sqlite3`. To also archive ordinary DMs and private room conversations, enable **Include direct and private messages**. Drafts stay in memory.
 
-**Settings → Channel logs** shows the log folder and lets you change it. The defaults are `%APPDATA%\Gewnabber\logs` on Windows, `~/Library/Application Support/Gewnabber/logs` on macOS, and `$XDG_CONFIG_HOME/Gewnabber/logs` (usually `~/.config/Gewnabber/logs`) on Linux. Changing folders directs new logs there. Existing archives stay in their original folder.
+**Settings → Conversation logs** lets you turn logging off, keep 2,000 or 5,000 lines per conversation, or keep everything on disk. Fresh installs default to 2,000 room lines. Existing installations retain unlimited room history until you choose a cap. Applying a cap removes older records in the current archive. Turning logging off stops both writes and history restoration and preserves the archive. You can also change the log folder. The defaults are `%APPDATA%\Gewnabber\logs` on Windows, `~/Library/Application Support/Gewnabber/logs` on macOS, and `$XDG_CONFIG_HOME/Gewnabber/logs` (usually `~/.config/Gewnabber/logs`) on Linux. Changing folders directs new logs there. Existing archives stay in their original folder.
 
 ## Build from source
 
@@ -48,6 +48,8 @@ cargo fmt --check
 cargo test --release --locked
 ```
 
-Gewnabber uses Rust, egui, OpenGL and tokio-xmpp. It keeps up to 32 open conversations and 200 lines per conversation in memory. Linux builds require the D-Bus development package (for example, `libdbus-1-dev` on Ubuntu).
+Gewnabber uses Rust, egui, OpenGL and tokio-xmpp. It keeps up to 32 open conversations and 200 lines per conversation in memory, with a 64 KiB text-and-record budget per buffer. SQLite reads only the newest records needed for the live transcript. Linux builds require the D-Bus development package (for example, `libdbus-1-dev` on Ubuntu).
 
 Distributed under [GPL-3.0-only](LICENSE).
+
+The bee icon is the Goonswarm Federation alliance emblem from the [EVE Online image service](https://images.evetech.net/alliances/1354830081/logo?size=512).

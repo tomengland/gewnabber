@@ -29,22 +29,28 @@ struct Chat {
     unread: usize,
     history_since: Option<i64>,
     lines: VecDeque<storage::Line>,
+    line_bytes: usize,
 }
 impl Chat {
     fn append(&mut self, sender: Option<String>, text: String) {
-        if self.lines.len() == storage::BUFFER_LIMIT {
-            self.lines.pop_front();
-        }
         let mins = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
             / 60;
-        self.lines.push_back((
+        let line = (
             format!("{:02}:{:02}", mins / 60 % 24, mins % 60),
             sender,
             text,
-        ));
+        );
+        self.line_bytes += storage::line_bytes(&line);
+        while self.lines.len() >= storage::BUFFER_LIMIT || self.line_bytes > storage::BUFFER_BYTES {
+            let Some(old) = self.lines.pop_front() else {
+                break;
+            };
+            self.line_bytes -= storage::line_bytes(&old);
+        }
+        self.lines.push_back(line);
     }
     fn label(&self) -> String {
         if let Some(nick) = self.jid.resource() {
@@ -69,6 +75,7 @@ struct App {
     manual_sign_in: bool,
     storage: Option<storage::Storage>,
     log_folder_edit: String,
+    log_policy_edit: Option<storage::LogPolicy>,
     host: String,
     nick: String,
     session: Option<Session>,
@@ -83,6 +90,15 @@ struct App {
     settings_open: bool,
     show_activity: bool,
     roster_serial: u64,
+}
+
+fn log_key(jid: &Jid, room: bool) -> std::borrow::Cow<'_, str> {
+    // A leading slash cannot occur in a bare room JID. Keep existing room archives readable.
+    if room {
+        jid.as_str().into()
+    } else {
+        format!("/dm/{jid}").into()
+    }
 }
 
 fn address(input: &str, domain: &str) -> Option<BareJid> {
@@ -160,6 +176,7 @@ impl App {
             .open(&mut self.settings_open)
             .collapsible(false)
             .resizable(false)
+            .vscroll(true)
             .default_width(320.)
             .show(ctx, |ui| {
                 ui.spacing_mut().interact_size.y = 30.;
@@ -192,8 +209,27 @@ impl App {
                     }
                 }
                 ui.separator();
-                ui.strong("Channel logs");
-                ui.label("Restore the latest 200 lines per room. Changing folders leaves existing logs in place.");
+                ui.strong("Conversation logs");
+                if let Some(store) = &mut self.storage {
+                    use storage::Retention::*;
+                    let draft = self.log_policy_edit.get_or_insert(store.policy);
+                    egui::ComboBox::from_label("Keep on disk").selected_text(draft.retention.label()).show_ui(ui, |ui| {
+                        for choice in [Off, Last2000, Last5000, Everything] {
+                            ui.selectable_value(&mut draft.retention, choice, choice.label());
+                        }
+                    });
+                    ui.add_enabled_ui(draft.retention != Off, |ui| {
+                        ui.checkbox(&mut draft.private, "Include direct and private messages");
+                    });
+                    if draft.retention != store.policy.retention && matches!(draft.retention, Last2000 | Last5000) {
+                        ui.label("Applying this limit removes older lines per conversation from this archive.");
+                    }
+                    if ui.add_enabled(*draft != store.policy, egui::Button::new("Apply logging settings")).clicked()
+                        && let Err(err) = store.set_policy(*draft) {
+                        self.notice = format!("Could not save logging settings: {err}");
+                    }
+                }
+                ui.label("Log folder");
                 ui.text_edit_singleline(&mut self.log_folder_edit);
                 if let Some(store) = &mut self.storage {
                     if let Some(err) = &store.log_error { ui.colored_label(ui.visuals().error_fg_color, err); }
@@ -280,8 +316,10 @@ impl App {
             return None;
         }
         let mut history = Default::default();
-        if room && let Some(store) = &self.storage {
-            match store.tail(&self.account, jid.as_str()) {
+        if let Some(store) = &self.storage
+            && store.policy.logs(room)
+        {
+            match store.tail(&self.account, &log_key(&jid, room)) {
                 Ok(tail) => history = tail,
                 Err(err) => self.notice = format!("Could not restore channel history: {err}"),
             }
@@ -295,6 +333,7 @@ impl App {
             pending_roster: None,
             draft: String::new(),
             unread: 0,
+            line_bytes: history.0.iter().map(storage::line_bytes).sum(),
             lines: history.0,
             history_since: history.1,
         });
@@ -477,10 +516,13 @@ impl App {
                         c.nicks.insert(sender.clone());
                     }
                     c.append(Some(sender), text);
-                    if room
-                        && let Some(store) = &self.storage
-                        && let Err(err) =
-                            store.append(&self.account, c.jid.as_str(), c.lines.back().unwrap())
+                    if let Some(store) = &self.storage
+                        && store.policy.logs(room)
+                        && let Err(err) = store.append(
+                            &self.account,
+                            &log_key(&c.jid, room),
+                            c.lines.back().unwrap(),
+                        )
                     {
                         self.notice = format!("Could not write channel log: {err}");
                     }
@@ -1068,6 +1110,38 @@ fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_archives_are_opt_in_and_scrollback_is_byte_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App {
+            account: "pilot@example.org".into(),
+            storage: Some(storage::Storage::open(root.path()).unwrap()),
+            ..Default::default()
+        };
+        let peer: Jid = "other@example.org".parse().unwrap();
+        let dm =
+            |body: String| Update::Line(peer.clone(), LineSource::Direct, "Other".into(), body);
+        app.update_event(dm("before opt-in".into()));
+        let key = log_key(&peer, false);
+        let store = app.storage.as_mut().unwrap();
+        assert!(store.tail(&app.account, &key).unwrap().0.is_empty());
+        store
+            .set_policy(storage::LogPolicy {
+                retention: storage::Retention::Everything,
+                private: true,
+            })
+            .unwrap();
+        for n in 0..200 {
+            app.update_event(dm(format!("{n} {}", "x".repeat(4000))));
+        }
+        assert!(app.chats[0].line_bytes <= storage::BUFFER_BYTES);
+        assert!(app.chats[0].lines.len() < storage::BUFFER_LIMIT);
+        app.chats.clear();
+        let i = app.chat(peer, false).unwrap();
+        assert!(app.chats[i].line_bytes <= storage::BUFFER_BYTES);
+        assert!(app.chats[i].lines.back().unwrap().2.starts_with("199 "));
+    }
 
     #[test]
     fn restart_rejoins_only_saved_rooms_and_restores_a_bounded_tail() {
