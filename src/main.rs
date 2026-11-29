@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod instance;
 mod network;
 mod storage;
 #[cfg(windows)]
@@ -949,6 +950,11 @@ fn save_preference(name: &str, value: &str) -> Option<()> {
 }
 
 fn main() -> eframe::Result<()> {
+    let Some(instance) =
+        instance::Instance::acquire().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?
+    else {
+        return Ok(());
+    };
     let _ = tokio_xmpp::rustls::crypto::ring::default_provider().install_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -961,6 +967,7 @@ fn main() -> eframe::Result<()> {
         "Gewnabber",
         options,
         Box::new(|cc| {
+            instance.attach(cc)?;
             let dark = preference_file("theme")
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .as_deref()

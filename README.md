@@ -23,6 +23,7 @@ Gewnabber discovers the server using DNS and connects with STARTTLS and certific
 - Double-click a nick in **Members** to open a private room conversation. To message someone by Jabber ID, choose **Direct message** under **New conversation**.
 - Open **Settings** to choose **Light** or **Dark** and decide whether to show joins and parts. Joins and parts start hidden. Preferences are saved on your device.
 - On Windows, closing the window keeps Gewnabber connected in the notification area by the clock. Click its icon to reopen it, or right-click and select **Quit Gewnabber** to exit.
+- Launching Gewnabber again brings your existing session back, including when its window is minimized or hidden in the Windows notification area.
 
 ## Pick up where you left off
 

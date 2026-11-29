@@ -71,7 +71,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) -> bool {
     true
 }
 
-fn restore(hwnd: HWND) {
+pub(crate) fn restore(hwnd: HWND) {
     unsafe {
         ShowWindow(
             hwnd,
