@@ -15,7 +15,7 @@ brew install --cask tomengland/gewnabber/gewnabber
 
 Open **Gewnabber** from Applications. To upgrade, run `brew update` followed by `brew upgrade --cask tomengland/gewnabber/gewnabber`. The release ZIP is also available for manual installation. [Latest release](https://github.com/tomengland/gewnabber/releases/latest)
 
-**Ubuntu (amd64)** — Add the signed APT repository once. Future versions arrive through normal APT upgrades.
+**Ubuntu 22.04 and 24.04 (amd64)** — Add the signed APT repository once. Future versions arrive through normal APT upgrades.
 
 ```sh
 sudo install -d -m 0755 /etc/apt/keyrings
