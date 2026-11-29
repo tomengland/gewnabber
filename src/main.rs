@@ -1260,6 +1260,23 @@ fn main() -> eframe::Result<()> {
     };
     let _ = tokio_xmpp::rustls::crypto::ring::default_provider().install_default();
     let options = eframe::NativeOptions {
+        #[cfg(target_os = "linux")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            // GNOME can decline activation of a minimized native Wayland surface.
+            // XWayland lets Open remap the window even without an activation token.
+            let gnome = std::env::var("XDG_CURRENT_DESKTOP")
+                .unwrap_or_default()
+                .split(':')
+                .any(|name| name.eq_ignore_ascii_case("GNOME"));
+            if gnome
+                && ["DISPLAY", "WAYLAND_DISPLAY"]
+                    .iter()
+                    .all(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+            {
+                builder.with_x11();
+            }
+        })),
         viewport: egui::ViewportBuilder::default()
             .with_icon(app_icon())
             .with_inner_size([920., 620.])

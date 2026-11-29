@@ -92,6 +92,9 @@ with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
                     click("Open Gewnabber")
                     assert wait_for(window_id) == xid
                     close_window()
+                    obj.Activate(0, 0, dbus_interface="org.kde.StatusNotifierItem")
+                    assert wait_for(window_id) == xid
+                    close_window()
                     subprocess.run([binary], env=app_env, check=True, timeout=5)
                     assert wait_for(window_id) == xid
                     close_window()

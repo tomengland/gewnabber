@@ -98,7 +98,7 @@ mod platform {
                     activate: Box::new(|s: &mut Self| {
                         // A compositor may withhold frames and activation indefinitely.
                         // Explicit tray Quit must still exit a minimized Wayland client.
-                        if s.wayland && HIDDEN.load(Ordering::Acquire) {
+                        if s.wayland {
                             crate::network::disconnect();
                             std::process::exit(0);
                         }

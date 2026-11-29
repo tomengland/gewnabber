@@ -1,6 +1,6 @@
 [package]
 name = "gewnabber"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "A room-first desktop Jabber client for Goonfleet"
@@ -31,6 +31,7 @@ windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Th
 cc = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false }
 ksni = { version = "0.3.8", features = ["blocking"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
@@ -45,5 +46,5 @@ lto = "thin"
 [dev-dependencies]
 tempfile = "3"
 
-[target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 winit = { version = "0.30", default-features = false }

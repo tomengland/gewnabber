@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 libgl1-mesa-dri libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev xvfb weston xdotool python3-xlib python3-dbus python3-gi
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 libgl1-mesa-dri libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev xvfb xwayland weston xdotool python3-xlib python3-dbus python3-gi
       - run: cargo +stable fmt --check
       - run: cargo +stable test --release --locked
       - run: cargo +stable build --release --locked
@@ -32,7 +32,7 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           export WAYLAND_DISPLAY=gewnabber-test
           unset DISPLAY
-          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" > "$RUNNER_TEMP/weston.log" 2>&1 &
+          weston --xwayland --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" > "$RUNNER_TEMP/weston.log" 2>&1 &
           compositor=$!
           trap 'kill "$compositor" 2>/dev/null || true' EXIT
           for i in $(seq 1 100); do
@@ -41,6 +41,10 @@ jobs:
           done
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
           dbus-run-session -- /usr/bin/python3 packaging/tests/linux-tray.py --wayland
+          # Exercise GNOME's dual-display configuration using a real XWayland server.
+          display=$(sed -n 's/.*xserver listening on display \(:[0-9][0-9]*\).*/\1/p' "$RUNNER_TEMP/weston.log" | head -1)
+          test -n "$display" || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
+          DISPLAY="$display" XDG_CURRENT_DESKTOP=ubuntu:GNOME dbus-run-session -- /usr/bin/python3 packaging/tests/linux-tray.py
       - name: Check menu-bar activation and background restore
         if: runner.os == 'macOS'
         run: |
