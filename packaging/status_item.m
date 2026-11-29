@@ -1,5 +1,7 @@
 #import <AppKit/AppKit.h>
 
+extern void gewnabber_disconnect(void);
+
 static NSStatusItem *statusItem;
 static __weak NSWindow *chatWindow;
 
@@ -21,6 +23,8 @@ static GewnabberMenu *menuTarget;
 
 // Called by eframe on the AppKit thread once its root NSView exists.
 void gewnabber_install_status(NSView *view, const unsigned char *png, size_t length) {
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification
+        object:NSApp queue:nil usingBlock:^(NSNotification *note) { gewnabber_disconnect(); }];
     chatWindow = view.window;
     statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:png length:length]];

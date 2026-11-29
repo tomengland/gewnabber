@@ -1,6 +1,9 @@
 #import "../status_item.m"
 #import <assert.h>
 
+static int disconnects;
+void gewnabber_disconnect(void) { disconnects++; }
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -26,5 +29,8 @@ int main(void) {
             [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
         }
         assert(window.visible);
+        assert(disconnects == 0);
+        [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationWillTerminateNotification object:NSApp];
+        assert(disconnects == 1);
     }
 }

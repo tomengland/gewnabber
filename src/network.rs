@@ -34,6 +34,7 @@ pub enum LineSource {
 
 pub enum Update {
     Online,
+    Rejoin,
     End(String),
     Presence {
         room: BareJid,
@@ -56,10 +57,24 @@ struct Feed(mpsc::Sender<Update>, egui::Context);
 impl Feed {
     async fn post(&self, event: Update) {
         if self.0.send(event).await.is_ok() {
-            #[cfg(target_os = "linux")]
-            crate::desktop::wake_session(&self.1);
+            crate::session::wake_session(&self.1);
             self.1.request_repaint();
         }
+    }
+}
+
+struct Shutdown {
+    stop: tokio::sync::oneshot::Sender<()>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+static SHUTDOWN: std::sync::Mutex<Option<Shutdown>> = std::sync::Mutex::new(None);
+
+pub fn disconnect() {
+    let current = SHUTDOWN.lock().unwrap().take();
+    if let Some(session) = current {
+        let _ = session.stop.send(());
+        let _ = session.done.recv_timeout(Duration::from_secs(3));
     }
 }
 
@@ -72,6 +87,9 @@ pub fn start(
 ) -> Session {
     let (commands, rx) = mpsc::channel(32);
     let (tx, updates) = mpsc::channel(128);
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    *SHUTDOWN.lock().unwrap() = Some(Shutdown { stop, done });
     std::thread::spawn(move || {
         let feed = Feed(tx, ctx);
         match tokio::runtime::Builder::new_current_thread()
@@ -89,9 +107,21 @@ pub fn start(
                     }
                 };
                 let bot = format!("directorbot@{}", jid.domain());
-                let client = Client::new_starttls(jid, password, dns, Default::default());
-                if let Err(reason) = run(client, rx, &feed, &bot, &director).await {
+                let mut client = Client::new_starttls(jid, password, dns, Default::default());
+                let result = tokio::select! {
+                    biased;
+                    _ = stopping => Ok(()),
+                    result = run(&mut client, rx, &feed, &bot, &director) => result,
+                };
+                if let Err(reason) = result {
                     feed.post(Update::End(reason)).await;
+                } else if client.bound_jid().is_some() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        client.send_stanza(Presence::unavailable().into()),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), client.send_end()).await;
                 }
             }),
             Err(err) => {
@@ -99,6 +129,7 @@ pub fn start(
                 feed.1.request_repaint();
             }
         }
+        let _ = finished.send(());
     });
     Session { commands, updates }
 }
@@ -112,7 +143,7 @@ async fn transmit(client: &mut Client, stanza: Stanza) -> Result<(), String> {
 }
 
 async fn run(
-    mut client: Client,
+    client: &mut Client,
     mut rx: mpsc::Receiver<Command>,
     feed: &Feed,
     bot: &str,
@@ -121,57 +152,76 @@ async fn run(
     let mut online = false;
     let deadline = tokio::time::sleep(Duration::from_secs(35));
     tokio::pin!(deadline);
+    let idle = Duration::from_secs(60);
+    let mut probing = false;
+    let mut probe_id = 0u64;
     loop {
         tokio::select! {
-            _ = &mut deadline, if !online => return Err("Connection timed out. Check your server and try again.".into()),
+            _ = &mut deadline => {
+                if !online { return Err("Connection timed out. Check your server and try again.".into()); }
+                if probing {
+                    return Err("Connection lost: the Jabber server stopped responding. Sign in again.".into());
+                }
+                probe_id += 1;
+                transmit(client, Iq::from_get(format!("connection-{probe_id}"), tokio_xmpp::parsers::ping::Ping).into()).await?;
+                probing = true;
+                deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(25));
+            }
             cmd = rx.recv() => match cmd {
-                None => { let _ = tokio::time::timeout(Duration::from_secs(2), client.send_end()).await; return Ok(()); }
+                None => return Ok(()),
                 Some(Command::Join(full, since)) => {
                     let mut muc = Muc::new();
                     if let Some(stamp) = since.and_then(chrono::DateTime::from_timestamp_millis) {
                         let history = History::new().with_since(tokio_xmpp::parsers::date::DateTime(stamp.fixed_offset()));
                         muc = muc.with_history(history);
                     }
-                    transmit(&mut client, Presence::available().with_to(full).with_payload(muc).into()).await?;
+                    transmit(client, Presence::available().with_to(full).with_payload(muc).into()).await?;
                 }
-                Some(Command::Roster(room, id)) => transmit(&mut client, Iq::from_get(id, DiscoItemsQuery { node: None, rsm: None }).with_to(room.into()).into()).await?,
-                Some(Command::Leave(full)) => transmit(&mut client, Presence::unavailable().with_to(full).into()).await?,
+                Some(Command::Roster(room, id)) => transmit(client, Iq::from_get(id, DiscoItemsQuery { node: None, rsm: None }).with_to(room.into()).into()).await?,
+                Some(Command::Leave(full)) => transmit(client, Presence::unavailable().with_to(full).into()).await?,
                 Some(Command::Send(dest, room, body)) => {
                     let private = !room && dest.resource().is_some();
                     let msg = if room { Message::groupchat(dest.clone()) } else if private {
                         Message::chat(dest.clone()).with_payload(MucUser::new())
                     } else { Message::chat(dest.clone()) };
-                    transmit(&mut client, msg.with_body(String::new().into(), body.clone()).into()).await?;
+                    transmit(client, msg.with_body(String::new().into(), body.clone()).into()).await?;
                     if !room { feed.post(Update::Line(dest, if private { LineSource::Private } else { LineSource::Direct }, "You".into(), body)).await; }
                 }
             },
-            event = client.next() => match event {
-                None => return Err("The server closed the connection.".into()),
-                Some(Event::Disconnected(e)) => return Err(e.to_string()),
-                Some(Event::Online { .. }) => {
-                    transmit(&mut client, Presence::available().into()).await?;
-                    online = true;
-                    feed.post(Update::Online).await;
-                }
-                Some(Event::Stanza(Stanza::Iq(Iq::Get { from, id, payload, .. }))) if payload.is("ping", "urn:xmpp:ping") => {
-                    transmit(&mut client, Iq::Result { to: from, from: None, id, payload: None }.into()).await?;
-                }
-                Some(Event::Stanza(stanza)) => {
-                    if let Stanza::Message(m) = &stanza
-                        && m.type_ == MessageType::Groupchat
-                        && let Some(from) = &m.from
-                        && let Some((_, subject)) = m.get_best_subject(vec!["en"])
-                    {
-                        feed.post(Update::Topic(from.to_bare(), subject.chars().take(4096).collect(), !delayed(m))).await;
-                    }
-                    if let Some(update) = incoming(stanza, bot, director.load(std::sync::atomic::Ordering::Relaxed)) {
-                        if matches!(update, Update::Line(_, LineSource::DirectorPing, _, _)) {
-                            #[cfg(windows)]
-                            crate::instance::restore_primary();
-                            #[cfg(unix)]
-                            crate::desktop::restore(&feed.1);
+            event = client.next() => {
+                probing = false;
+                deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                match event {
+                    None => return Err("The server closed the connection.".into()),
+                    Some(Event::Disconnected(e)) => return Err(e.to_string()),
+                    Some(Event::Online { resumed, .. }) => {
+                        if !resumed {
+                            transmit(client, Presence::available().into()).await?;
+                            if online { feed.post(Update::Rejoin).await; }
                         }
-                        feed.post(update).await;
+                        online = true;
+                        feed.post(Update::Online).await;
+                    }
+                    Some(Event::Stanza(Stanza::Iq(Iq::Get { from, id, payload, .. }))) if payload.is("ping", "urn:xmpp:ping") => {
+                        transmit(client, Iq::Result { to: from, from: None, id, payload: None }.into()).await?;
+                    }
+                    Some(Event::Stanza(stanza)) => {
+                        if let Stanza::Message(m) = &stanza
+                            && m.type_ == MessageType::Groupchat
+                            && let Some(from) = &m.from
+                            && let Some((_, subject)) = m.get_best_subject(vec!["en"])
+                        {
+                            feed.post(Update::Topic(from.to_bare(), subject.chars().take(4096).collect(), !delayed(m))).await;
+                        }
+                        if let Some(update) = incoming(stanza, bot, director.load(std::sync::atomic::Ordering::Relaxed)) {
+                            if matches!(update, Update::Line(_, LineSource::DirectorPing, _, _)) {
+                                #[cfg(windows)]
+                                crate::instance::restore_primary();
+                                #[cfg(unix)]
+                                crate::desktop::restore(&feed.1);
+                            }
+                            feed.post(update).await;
+                        }
                     }
                 }
             }

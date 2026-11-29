@@ -99,6 +99,7 @@ mod platform {
                         // A compositor may withhold frames and activation indefinitely.
                         // Explicit tray Quit must still exit a minimized Wayland client.
                         if s.wayland && HIDDEN.load(Ordering::Acquire) {
+                            crate::network::disconnect();
                             std::process::exit(0);
                         }
                         quit(&s.ctx);
@@ -147,9 +148,6 @@ mod platform {
                 wayland,
             }
         }
-        pub fn uses_wayland(&self) -> bool {
-            self.wayland
-        }
         pub fn close_window(&self, ctx: &egui::Context) {
             if QUITTING.load(Ordering::Acquire) {
                 return;
@@ -192,54 +190,11 @@ mod platform {
 
 pub use platform::{Tray, restore};
 
-// Minimized Wayland surfaces can stop receiving frame callbacks entirely.
-// Drain XMPP events independently so a busy room cannot fill the bounded
-// queue and block the network worker before the next directorbot ping.
 #[cfg(target_os = "linux")]
-pub fn wayland_app(
-    app: crate::App,
-    ctx: &egui::Context,
-) -> std::io::Result<impl eframe::App + use<>> {
-    use std::sync::{Arc, Mutex, mpsc::sync_channel};
-    struct Shared(Arc<Mutex<crate::App>>, egui::Context);
-    impl Drop for Shared {
-        fn drop(&mut self) {
-            self.1.data_mut(|d| {
-                d.remove::<std::sync::mpsc::SyncSender<()>>(egui::Id::new("wayland-network-wake"))
-            });
-        }
-    }
-    impl eframe::App for Shared {
-        fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-            wayland::remove();
-        }
+pub use wayland::remove as remove_wayland;
 
-        fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-            self.0.lock().unwrap().update(ctx, frame);
-        }
-    }
-    let shared = Shared(Arc::new(Mutex::new(app)), ctx.clone());
-    let weak = Arc::downgrade(&shared.0);
-    let (tx, rx) = sync_channel::<()>(1);
-    let worker_ctx = ctx.clone();
-    std::thread::Builder::new()
-        .name("wayland-session".into())
-        .spawn(move || {
-            while rx.recv().is_ok() {
-                let Some(app) = weak.upgrade() else { break };
-                app.lock().unwrap().drain_updates(&worker_ctx);
-            }
-        })?;
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("wayland-network-wake"), tx));
-    wake_session(ctx);
-    Ok(shared)
-}
-
-#[cfg(target_os = "linux")]
-pub fn wake_session(ctx: &egui::Context) {
-    if let Some(tx) = ctx.data(|d| {
-        d.get_temp::<std::sync::mpsc::SyncSender<()>>(egui::Id::new("wayland-network-wake"))
-    }) {
-        let _ = tx.try_send(());
-    }
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn gewnabber_disconnect() {
+    crate::network::disconnect();
 }

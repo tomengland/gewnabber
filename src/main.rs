@@ -4,6 +4,7 @@ mod desktop;
 mod instance;
 mod media;
 mod network;
+mod session;
 mod storage;
 #[cfg(windows)]
 mod tray;
@@ -551,6 +552,21 @@ impl App {
                     }
                 }
             }
+            Update::Rejoin => {
+                let mut joins = Vec::new();
+                for c in self.chats.iter_mut().filter(|c| c.room) {
+                    c.ready = false;
+                    c.nicks.clear();
+                    c.pending_roster = None;
+                    c.topic_seen = false;
+                    if let Ok(full) = c.jid.to_bare().with_resource_str(&self.nick) {
+                        joins.push(Command::Join(full, c.history_since));
+                    }
+                }
+                for join in joins {
+                    self.command(join);
+                }
+            }
             Update::End(reason) => {
                 self.pending_login = None;
                 self.online = false;
@@ -670,6 +686,9 @@ impl App {
                 }
                 if let Some(i) = self.chat(jid, room) {
                     let c = &mut self.chats[i];
+                    if room && source != LineSource::RoomHistory {
+                        c.history_since = Some(chrono::Utc::now().timestamp_millis());
+                    }
                     if source == LineSource::LiveOccupant {
                         if sender != self.nick
                             && (mentioned(&text, &self.nick)
@@ -785,6 +804,7 @@ impl App {
                     })
                     .clicked()
             {
+                network::disconnect();
                 self.session = None;
                 self.pending_login = None;
                 self.online = false;
@@ -1355,11 +1375,7 @@ fn main() -> eframe::Result<()> {
                 Err(err) => app.notice = format!("Saved sign-in unavailable: {err}"),
                 Ok(None) => {}
             }
-            #[cfg(target_os = "linux")]
-            if app.desktop.as_ref().is_some_and(|tray| tray.uses_wayland()) {
-                return Ok(Box::new(desktop::wayland_app(app, &cc.egui_ctx)?));
-            }
-            Ok(Box::new(app))
+            Ok(Box::new(session::background_app(app, &cc.egui_ctx)?))
         }),
     )
 }
@@ -1555,6 +1571,39 @@ mod tests {
         assert_eq!(app.chats[0].lines.back().unwrap().2, "204");
         assert!(!app.chats[0].ready);
     }
+    #[test]
+    fn hidden_session_drains_bursts_and_rejoins_after_stream_reset() {
+        let ctx = egui::Context::default();
+        let (commands, mut outgoing) = tokio::sync::mpsc::channel(32);
+        let (tx, updates) = tokio::sync::mpsc::channel(128);
+        let mut app = App {
+            online: true,
+            nick: "Pilot".into(),
+            session: Some(Session { commands, updates }),
+            ..Default::default()
+        };
+        let room: BareJid = "fleet@conference.example.org".parse().unwrap();
+        let index = app.chat(room, true).unwrap();
+        app.chats[index].ready = true;
+        app.chats[index].history_since = Some(1234);
+        let _window = session::background_app(app, &ctx).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                for _ in 0..300 {
+                    tx.send(Update::Notice(String::new())).await.unwrap();
+                    session::wake_session(&ctx);
+                }
+                tx.send(Update::Rejoin).await.unwrap();
+                session::wake_session(&ctx);
+                assert!(matches!(outgoing.recv().await, Some(Command::Join(full, Some(1234))) if full.as_str() == "fleet@conference.example.org/Pilot"));
+            }).await.expect("hidden window must process updates without a frame");
+        });
+    }
+
     #[test]
     fn settings_text_rasterizes_at_the_current_monitor_scale() {
         let ctx = egui::Context::default();
