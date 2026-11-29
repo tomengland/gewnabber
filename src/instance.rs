@@ -142,7 +142,7 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
-    use eframe::egui::ViewportCommand;
+
     use std::{
         fs::{self, File, TryLockError},
         io,
@@ -207,9 +207,7 @@ mod platform {
                     let mut buf = [0; 8];
                     while let Ok(len) = listener.recv(&mut buf) {
                         if &buf[..len] == b"open" {
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                            ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            crate::desktop::restore(&ctx);
                         }
                     }
                 })?;

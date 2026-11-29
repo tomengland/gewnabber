@@ -56,6 +56,8 @@ struct Feed(mpsc::Sender<Update>, egui::Context);
 impl Feed {
     async fn post(&self, event: Update) {
         if self.0.send(event).await.is_ok() {
+            #[cfg(target_os = "linux")]
+            crate::desktop::wake_session(&self.1);
             self.1.request_repaint();
         }
     }
@@ -172,9 +174,7 @@ async fn run(
                             #[cfg(windows)]
                             crate::instance::restore_primary();
                             #[cfg(unix)]
-                            for cmd in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] {
-                                feed.1.send_viewport_cmd(cmd);
-                            }
+                            crate::desktop::restore(&feed.1);
                         }
                         feed.post(update).await;
                     }

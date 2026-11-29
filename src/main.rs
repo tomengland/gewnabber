@@ -1,4 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#[cfg(unix)]
+mod desktop;
 mod instance;
 mod network;
 mod storage;
@@ -100,6 +102,8 @@ impl ChannelCounts {
 
 #[derive(Default)]
 struct App {
+    #[cfg(unix)]
+    desktop: Option<desktop::Tray>,
     logo: Option<egui::TextureHandle>,
     account: String,
     password: String,
@@ -381,6 +385,10 @@ impl App {
                     }
                 }
                 self.director.store(popup, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(unix)]
+                if ui.button("Quit Gewnabber").clicked() {
+                    desktop::quit(ctx);
+                }
                 ui.strong("Conversation activity");
                 if ui
                     .checkbox(&mut self.show_activity, "Show joins and parts")
@@ -1039,8 +1047,8 @@ impl App {
         });
     }
 }
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+impl App {
+    fn drain_updates(&mut self, ctx: &egui::Context) {
         for i in 0..128 {
             let Some(s) = self.session.as_mut() else {
                 break;
@@ -1059,6 +1067,17 @@ impl eframe::App for App {
                 Err(_) => break,
             }
         }
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(unix)]
+        if ctx.input(|i| i.viewport().close_requested())
+            && let Some(tray) = &self.desktop
+        {
+            tray.close_window(ctx);
+        }
+        self.drain_updates(ctx);
         {
             egui::TopBottomPanel::top("buffer controls")
                 .frame(
@@ -1270,6 +1289,8 @@ fn main() -> eframe::Result<()> {
                 egui::TextureOptions::LINEAR,
             );
             let mut app = App {
+                #[cfg(unix)]
+                desktop: Some(desktop::Tray::install(cc)),
                 logo: Some(logo),
                 channel_counts: preference_file("channel-counts")
                     .and_then(|p| std::fs::read_to_string(p).ok())
@@ -1319,6 +1340,10 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => app.notice = format!("Saved sign-in unavailable: {err}"),
                 Ok(None) => {}
+            }
+            #[cfg(target_os = "linux")]
+            if app.desktop.as_ref().is_some_and(|tray| tray.uses_wayland()) {
+                return Ok(Box::new(desktop::wayland_app(app, &cc.egui_ctx)?));
             }
             Ok(Box::new(app))
         }),

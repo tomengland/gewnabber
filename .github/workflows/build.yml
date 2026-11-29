@@ -14,10 +14,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev xvfb xdotool python3-xlib python3-dbus python3-gi
       - run: cargo +stable fmt --check
       - run: cargo +stable test --release --locked
       - run: cargo +stable build --release --locked
+      - name: Check X11 close, tray reopen, second launch and quit
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- xvfb-run -a /usr/bin/python3 packaging/tests/linux-tray.py
+      - name: Check menu-bar activation and background restore
+        if: runner.os == 'macOS'
+        run: |
+          clang -fobjc-arc -framework AppKit packaging/tests/macos-status.m -o "$RUNNER_TEMP/check-status"
+          "$RUNNER_TEMP/check-status"
       - if: runner.os == 'Windows'
         run: Compress-Archive -Path target/release/gewnabber.exe -DestinationPath gewnabber-windows-x86_64.zip
       - if: runner.os == 'Linux'

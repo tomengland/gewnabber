@@ -5,8 +5,8 @@
   <key>CFBundleIdentifier</key><string>com.github.tomengland.gewnabber</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>gewnabber</string>
-  <key>CFBundleVersion</key><string>0.5.2</string>
-  <key>CFBundleShortVersionString</key><string>0.5.2</string>
+  <key>CFBundleVersion</key><string>0.6.0</string>
+  <key>CFBundleShortVersionString</key><string>0.6.0</string>
   <key>CFBundleIconFile</key><string>gewnabber.icns</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

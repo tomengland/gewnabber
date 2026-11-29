@@ -1,0 +1,97 @@
+"""Exercise the shipped X11 binary against an isolated StatusNotifier host."""
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+from Xlib import X, display, protocol
+
+WATCHER = "org.kde.StatusNotifierWatcher"
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+
+
+class Watcher(dbus.service.Object):
+    @dbus.service.method(WATCHER, in_signature="s", out_signature="")
+    def RegisterStatusNotifierItem(self, service):
+        print("Registered", service, flush=True)
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if prop == "IsStatusNotifierHostRegistered":
+            return dbus.Boolean(True)
+        raise dbus.exceptions.DBusException("Unknown property")
+
+
+if "--watcher" in sys.argv:
+    watcher = Watcher(dbus.service.BusName(WATCHER, bus), "/StatusNotifierWatcher")
+    GLib.MainLoop().run()
+    sys.exit()
+
+binary = str(Path("target/release/gewnabber").resolve())
+
+
+def wait_for(probe):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        value = probe()
+        if value:
+            return value
+        time.sleep(0.1)
+    raise AssertionError(f"Timed out waiting for {probe}")
+
+
+def window_id():
+    result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Gewnabber$"],
+                            capture_output=True, text=True)
+    return int(result.stdout.splitlines()[0]) if result.stdout else None
+
+
+with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
+    try:
+        wait_for(lambda: bus.name_has_owner(WATCHER))
+        with subprocess.Popen([binary], env={**os.environ, "XDG_CONFIG_HOME": os.environ["RUNNER_TEMP"]}) as app:
+            try:
+                xid = wait_for(window_id)
+                name = wait_for(lambda: next((n for n in bus.list_names()
+                                    if n.startswith(f"org.kde.StatusNotifierItem-{app.pid}-")), None))
+                obj = bus.get_object(name, "/StatusNotifierItem")
+                assert obj.Get("org.kde.StatusNotifierItem", "IconPixmap",
+                               dbus_interface="org.freedesktop.DBus.Properties")
+                menu = dbus.Interface(bus.get_object(name, "/MenuBar"), "com.canonical.dbusmenu")
+                _, layout = menu.GetLayout(0, -1, ["label"])
+                entries = {props.get("label"): item for item, props, _ in layout[2]}
+                xserver = display.Display()
+                window = xserver.create_resource_object("window", xid)
+
+                def close_window():
+                    event = protocol.event.ClientMessage(window=window,
+                        client_type=xserver.intern_atom("WM_PROTOCOLS"),
+                        data=(32, [xserver.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]))
+                    window.send_event(event)
+                    xserver.flush()
+                    wait_for(lambda: window.get_attributes().map_state != X.IsViewable)
+                    assert app.poll() is None
+
+                def click(label):
+                    menu.Event(entries[label], "clicked", dbus.String("", variant_level=1), dbus.UInt32(0))
+
+                close_window()
+                click("Open Gewnabber")
+                assert wait_for(window_id) == xid
+                close_window()
+                subprocess.run([binary], check=True, timeout=5)
+                assert wait_for(window_id) == xid
+                close_window()
+                click("Quit Gewnabber")
+                assert app.wait(timeout=10) == 0
+            finally:
+                if app.poll() is None:
+                    app.terminate()
+    finally:
+        watcher.terminate()
