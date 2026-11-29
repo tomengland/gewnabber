@@ -20,7 +20,9 @@ sudo apt update
 sudo apt install gewnabber
 ```
 
-Launch **Gewnabber** from Applications or run `gewnabber` in a desktop terminal. Future releases arrive through normal APT upgrades. The archive key fingerprint is `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. For a one-time installation, download the amd64 `.deb` from Releases and run `sudo apt install ./gewnabber_0.4.0_amd64.deb` from the download directory.
+Room mentions and topic changes can flash the conversation outline. Click the conversation to acknowledge its alerts and clear the mention count. In a room, type the first letters of a nickname and press Tab to address that person. Under Settings, enable **Bring directorbot messages to the front** to restore the window and open incoming private pings from directorbot on your account domain.
+
+Launch **Gewnabber** from Applications or run `gewnabber` in a desktop terminal. Future releases arrive through normal APT upgrades. The archive key fingerprint is `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. For a one-time installation, download the amd64 `.deb` from Releases and run `sudo apt install ./gewnabber_0.5.0_amd64.deb` from the download directory.
 
 ## Join your first room
 

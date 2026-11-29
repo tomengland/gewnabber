@@ -24,6 +24,9 @@ struct Chat {
     ready: bool,
     nicks: BTreeSet<String>,
     topic: String,
+    topic_seen: bool,
+    topic_alert: bool,
+    mentions: usize,
     pending_roster: Option<(String, BTreeSet<String>)>,
     draft: String,
     unread: usize,
@@ -90,6 +93,54 @@ struct App {
     settings_open: bool,
     show_activity: bool,
     roster_serial: u64,
+    flash_mentions: bool,
+    flash_topics: bool,
+    director: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn mentioned(text: &str, nick: &str) -> bool {
+    let nick = nick.to_lowercase();
+    if nick.is_empty() {
+        return false;
+    }
+    let body = text.to_lowercase();
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    body.match_indices(&nick).any(|(start, _)| {
+        !body[..start].chars().next_back().is_some_and(name_char)
+            && !body[start + nick.len()..]
+                .chars()
+                .next()
+                .is_some_and(name_char)
+    })
+}
+
+fn complete_nick(draft: &mut String, caret: usize, nicks: &BTreeSet<String>) -> Option<usize> {
+    let end = draft
+        .char_indices()
+        .nth(caret)
+        .map_or(draft.len(), |(i, _)| i);
+    let start = draft[..end]
+        .trim_end_matches(|c: char| !c.is_whitespace())
+        .len();
+    let token = &draft[start..end];
+    let prefix = token.trim_start_matches(['@', '&']).to_lowercase();
+    if prefix.is_empty() {
+        return None;
+    }
+    let nick = nicks
+        .iter()
+        .find(|n| n.to_lowercase().starts_with(&prefix))?;
+    let replacement = format!("{nick}: ");
+    let tail = &draft[end..];
+    let suffix = tail.strip_prefix(':').unwrap_or(tail);
+    let stop = draft.len() - suffix.strip_prefix(' ').unwrap_or(suffix).len();
+    if draft[..start].chars().count() + replacement.chars().count() + draft[stop..].chars().count()
+        > 4096
+    {
+        return None;
+    }
+    draft.replace_range(start..stop, &replacement);
+    Some(draft[..start + replacement.len()].chars().count())
 }
 
 fn log_key(jid: &Jid, room: bool) -> std::borrow::Cow<'_, str> {
@@ -247,6 +298,18 @@ impl App {
                     });
                 }
                 ui.separator();
+                ui.strong("Conversation alerts");
+                let mut popup = self.director.load(std::sync::atomic::Ordering::Relaxed);
+                for (value, label, key) in [
+                    (&mut self.flash_mentions, "Flash when my name is mentioned", "flash-mentions"),
+                    (&mut self.flash_topics, "Flash when a room topic changes", "flash-topics"),
+                    (&mut popup, "Bring directorbot messages to the front", "director-popup"),
+                ] {
+                    if ui.checkbox(value, label).changed() && save_preference(key, &value.to_string()).is_none() {
+                        self.notice = "Could not save your alert preference.".into();
+                    }
+                }
+                self.director.store(popup, std::sync::atomic::Ordering::Relaxed);
                 ui.strong("Conversation activity");
                 if ui
                     .checkbox(&mut self.show_activity, "Show joins and parts")
@@ -281,6 +344,7 @@ impl App {
             self.password.clone(),
             self.host.trim().into(),
             ctx.clone(),
+            self.director.clone(),
         ));
         let password = std::mem::take(&mut self.password);
         self.pending_login = (!self.manual_sign_in).then(|| storage::Login {
@@ -330,6 +394,9 @@ impl App {
             ready: !room,
             nicks: BTreeSet::new(),
             topic: String::new(),
+            topic_seen: false,
+            topic_alert: false,
+            mentions: 0,
             pending_roster: None,
             draft: String::new(),
             unread: 0,
@@ -406,12 +473,14 @@ impl App {
                 self.notice = reason;
             }
             Update::Notice(s) => self.notice = s,
-            Update::Topic(room, topic) => {
+            Update::Topic(room, topic, live) => {
                 if let Some(c) = self
                     .chats
                     .iter_mut()
                     .find(|c| c.room && c.jid.as_str() == room.as_str())
                 {
+                    c.topic_alert |= self.flash_topics && live && c.topic_seen && c.topic != topic;
+                    c.topic_seen = true;
                     c.topic = topic;
                 }
             }
@@ -451,6 +520,7 @@ impl App {
                             self.notice = format!("Could not remember room: {err}");
                         }
                         if !present {
+                            c.topic_seen = false;
                             c.nicks.clear();
                             c.pending_roster = None;
                             self.notice = format!(
@@ -513,7 +583,19 @@ impl App {
                 if let Some(i) = self.chat(jid, room) {
                     let c = &mut self.chats[i];
                     if source == LineSource::LiveOccupant {
+                        if sender != self.nick
+                            && (mentioned(&text, &self.nick)
+                                || self
+                                    .account
+                                    .split_once('@')
+                                    .is_some_and(|(name, _)| mentioned(&text, name)))
+                        {
+                            c.mentions = c.mentions.saturating_add(1);
+                        }
                         c.nicks.insert(sender.clone());
+                    }
+                    if source == LineSource::DirectorPing {
+                        self.selected = Some(i);
                     }
                     c.append(Some(sender), text);
                     if let Some(store) = &self.storage
@@ -575,14 +657,36 @@ impl App {
                         if c.unread > 0 {
                             label.push_str(&format!("  ({})", c.unread));
                         }
-                        if ui
+                        if c.mentions > 0 {
+                            label.push_str(&format!("  @{}", c.mentions));
+                        }
+                        let response = ui
                             .add_sized(
                                 [ui.available_width(), 24.],
                                 egui::SelectableLabel::new(self.selected == Some(i), label),
                             )
-                            .on_hover_text(c.jid.to_string())
-                            .clicked()
+                            .on_hover_text(c.jid.to_string());
+                        if (self.flash_mentions && c.mentions > 0)
+                            || (self.flash_topics && c.topic_alert)
                         {
+                            let bright = ui.input(|i| (i.time * 2.) as u64 % 2 == 0);
+                            let red = if bright {
+                                Color32::from_rgb(225, 59, 65)
+                            } else {
+                                Color32::from_rgb(151, 60, 66)
+                            };
+                            ui.painter().rect_stroke(
+                                response.rect.shrink(1.),
+                                6.,
+                                (2., red),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                        if response.clicked() {
+                            c.mentions = 0;
+                            c.topic_alert = false;
                             self.selected = Some(i);
                             c.unread = 0;
                         }
@@ -742,9 +846,30 @@ impl App {
                 .inner_margin(7)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let id = ui.make_persistent_id(("composer", &c.jid, c.room));
+                        if c.room
+                            && c.ready
+                            && ui.memory(|m| m.has_focus(id))
+                            && ui
+                                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+                            && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id)
+                            && let Some(cursor) = state.cursor.char_range()
+                            && cursor.primary.index == cursor.secondary.index
+                            && let Some(pos) =
+                                complete_nick(&mut c.draft, cursor.primary.index, &c.nicks)
+                        {
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(
+                                    egui::text::CCursor::new(pos),
+                                )));
+                            egui::TextEdit::store_state(ui.ctx(), id, state);
+                        }
                         let response = ui.add_enabled(
                             c.ready,
                             egui::TextEdit::singleline(&mut c.draft)
+                                .id(id)
+                                .lock_focus(c.room)
                                 .frame(false)
                                 .margin(egui::Margin::symmetric(6, 6))
                                 .min_size(egui::vec2(0., 32.))
@@ -985,6 +1110,13 @@ impl eframe::App for App {
         self.settings(ctx);
     }
 }
+fn read_flag(key: &str, default: bool) -> bool {
+    preference_file(key)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(default)
+}
+
 fn save_preference(name: &str, value: &str) -> Option<()> {
     let path = preference_file(name)?;
     std::fs::create_dir_all(path.parent()?).ok()?;
@@ -1062,6 +1194,12 @@ fn main() -> eframe::Result<()> {
             );
             let mut app = App {
                 logo: Some(logo),
+                flash_mentions: read_flag("flash-mentions", true),
+                flash_topics: read_flag("flash-topics", true),
+                director: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_flag(
+                    "director-popup",
+                    false,
+                ))),
                 #[cfg(windows)]
                 notice: if tray::install(cc) {
                     String::new()
@@ -1110,6 +1248,48 @@ fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentions_count_live_messages_and_topics_ignore_join_state() {
+        let mut app = App {
+            nick: "Blue Bee".into(),
+            account: "pilot@example.org".into(),
+            flash_topics: true,
+            ..Default::default()
+        };
+        let room: BareJid = "room@conference.example.org".parse().unwrap();
+        let idx = app.chat(room.clone(), true).unwrap();
+        for (source, sender, body) in [
+            (LineSource::Room, "X", "pilot"),
+            (LineSource::LiveOccupant, "Blue Bee", "pilot"),
+            (LineSource::LiveOccupant, "X", "copilot pilot_two"),
+            (LineSource::LiveOccupant, "X", "@PILOT, &pilot"),
+            (LineSource::LiveOccupant, "X", "hey Blue Bee!"),
+        ] {
+            app.update_event(Update::Line(
+                room.clone().into(),
+                source,
+                sender.into(),
+                body.into(),
+            ));
+        }
+        assert_eq!(app.chats[idx].mentions, 2);
+        for (topic, live) in [("first", true), ("old", false), ("old", true)] {
+            app.update_event(Update::Topic(room.clone(), topic.into(), live));
+            assert!(!app.chats[idx].topic_alert);
+        }
+        app.update_event(Update::Topic(room, "new".into(), true));
+        assert!(app.chats[idx].topic_alert);
+    }
+
+    #[test]
+    fn tab_completes_unicode_at_caret_and_preserves_following_message() {
+        let nicks = BTreeSet::from(["Éclair".into()]);
+        let mut draft = "hey &éC: welcome".to_owned();
+        assert_eq!(complete_nick(&mut draft, 7, &nicks), Some(12));
+        assert_eq!(draft, "hey Éclair: welcome");
+        assert_eq!(complete_nick(&mut draft, 3, &nicks), None);
+    }
 
     #[test]
     fn private_archives_are_opt_in_and_scrollback_is_byte_bounded() {

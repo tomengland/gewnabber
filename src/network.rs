@@ -25,6 +25,7 @@ pub enum Command {
 #[derive(PartialEq, Eq)]
 pub enum LineSource {
     Direct,
+    DirectorPing,
     Private,
     Room,
     LiveOccupant,
@@ -40,7 +41,7 @@ pub enum Update {
         own: bool,
     },
     Line(Jid, LineSource, String, String),
-    Topic(BareJid, String),
+    Topic(BareJid, String, bool),
     Roster(BareJid, String, Vec<String>),
     Notice(String),
 }
@@ -59,7 +60,13 @@ impl Feed {
     }
 }
 
-pub fn start(jid: BareJid, password: String, host: String, ctx: egui::Context) -> Session {
+pub fn start(
+    jid: BareJid,
+    password: String,
+    host: String,
+    ctx: egui::Context,
+    director: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Session {
     let (commands, rx) = mpsc::channel(32);
     let (tx, updates) = mpsc::channel(128);
     std::thread::spawn(move || {
@@ -78,8 +85,9 @@ pub fn start(jid: BareJid, password: String, host: String, ctx: egui::Context) -
                         resolver: None,
                     }
                 };
+                let bot = format!("directorbot@{}", jid.domain());
                 let client = Client::new_starttls(jid, password, dns, Default::default());
-                if let Err(reason) = run(client, rx, &feed).await {
+                if let Err(reason) = run(client, rx, &feed, &bot, &director).await {
                     feed.post(Update::End(reason)).await;
                 }
             }),
@@ -104,6 +112,8 @@ async fn run(
     mut client: Client,
     mut rx: mpsc::Receiver<Command>,
     feed: &Feed,
+    bot: &str,
+    director: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
     let mut online = false;
     let deadline = tokio::time::sleep(Duration::from_secs(35));
@@ -149,13 +159,34 @@ async fn run(
                         && let Some(from) = &m.from
                         && let Some((_, subject)) = m.get_best_subject(vec!["en"])
                     {
-                        feed.post(Update::Topic(from.to_bare(), subject.chars().take(4096).collect())).await;
+                        feed.post(Update::Topic(from.to_bare(), subject.chars().take(4096).collect(), !delayed(m))).await;
                     }
-                    if let Some(update) = interpret(stanza) { feed.post(update).await; }
+                    let activate = matches!(&stanza, Stanza::Message(m)
+                        if matches!(m.type_, MessageType::Chat | MessageType::Normal)
+                        && !delayed(m) && m.from.as_ref().is_some_and(|j| j.to_bare().as_str() == bot))
+                        && director.load(std::sync::atomic::Ordering::Relaxed);
+                    if let Some(mut update) = interpret(stanza) {
+                        if activate && let Update::Line(_, source @ LineSource::Direct, _, _) = &mut update {
+                            *source = LineSource::DirectorPing;
+                            #[cfg(windows)]
+                            crate::instance::restore_primary();
+                            #[cfg(unix)]
+                            for cmd in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] {
+                                feed.1.send_viewport_cmd(cmd);
+                            }
+                        }
+                        feed.post(update).await;
+                    }
                 }
             }
         }
     }
+}
+
+fn delayed(m: &Message) -> bool {
+    m.payloads
+        .iter()
+        .any(|el| el.is("delay", "urn:xmpp:delay") || el.is("x", "jabber:x:delay"))
 }
 
 fn interpret(stanza: Stanza) -> Option<Update> {
@@ -210,12 +241,7 @@ fn interpret(stanza: Stanza) -> Option<Update> {
                     LineSource::Private
                 } else if !room {
                     LineSource::Direct
-                } else if from.resource().is_some()
-                    && !m
-                        .payloads
-                        .iter()
-                        .any(|el| el.is("delay", "urn:xmpp:delay") || el.is("x", "jabber:x:delay"))
-                {
+                } else if from.resource().is_some() && !delayed(&m) {
                     LineSource::LiveOccupant
                 } else {
                     LineSource::Room

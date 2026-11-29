@@ -38,6 +38,15 @@ mod platform {
     ) -> isize {
         if msg == ACTIVATE {
             crate::tray::restore(hwnd);
+            if wp == 1 {
+                use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                unsafe {
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                    SetForegroundWindow(hwnd);
+                    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                }
+            }
             return 0;
         }
         unsafe {
@@ -57,6 +66,16 @@ mod platform {
             }
         }
         1
+    }
+
+    pub fn restore_primary() {
+        let mut window: HWND = ptr::null_mut();
+        unsafe {
+            EnumWindows(Some(find_window), (&raw mut window) as LPARAM);
+            if !window.is_null() {
+                PostMessageW(window, ACTIVATE, 1, 0);
+            }
+        }
     }
 
     impl Instance {
@@ -200,3 +219,5 @@ mod platform {
 }
 
 pub use platform::Instance;
+#[cfg(windows)]
+pub use platform::restore_primary;
