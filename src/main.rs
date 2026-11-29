@@ -1410,6 +1410,8 @@ fn main() -> eframe::Result<()> {
         if desktop::wait_for_open() {
             continue;
         }
+        #[cfg(target_os = "linux")]
+        network::disconnect();
         return Ok(());
     }
 }

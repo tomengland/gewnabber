@@ -5,6 +5,11 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 
 pub fn quit(ctx: &egui::Context) {
     QUITTING.store(true, Ordering::Release);
+    #[cfg(target_os = "linux")]
+    if platform::quit_hidden_or_close_current(ctx) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
     restore(ctx);
     ctx.send_viewport_cmd(ViewportCommand::Close);
 }
@@ -85,13 +90,29 @@ mod platform {
         let mut window = OPEN.wait_while(window, |w| !w.open_requested).unwrap();
         window.closed_to_tray = false;
         window.open_requested = false;
-        true
+        !QUITTING.load(Ordering::Acquire)
+    }
+
+    pub fn quit_hidden_or_close_current(ctx: &egui::Context) -> bool {
+        let mut window = WINDOW.lock().unwrap();
+        if window.closed_to_tray {
+            window.open_requested = true;
+            OPEN.notify_one();
+            return true;
+        }
+        let current = window.current.clone();
+        drop(window);
+        if let Some(current) = current {
+            current.send_viewport_cmd(ViewportCommand::Close);
+            return true;
+        }
+        restore(ctx);
+        false
     }
 
     static HIDDEN: AtomicBool = AtomicBool::new(false);
 
     struct Indicator {
-        wayland: bool,
         ctx: egui::Context,
         online: Arc<AtomicBool>,
     }
@@ -128,15 +149,7 @@ mod platform {
                 ksni::MenuItem::Separator,
                 StandardItem {
                     label: "Quit Gewnabber".into(),
-                    activate: Box::new(|s: &mut Self| {
-                        // A compositor may withhold frames and activation indefinitely.
-                        // Explicit tray Quit must still exit a minimized Wayland client.
-                        if s.wayland {
-                            crate::network::disconnect();
-                            std::process::exit(0);
-                        }
-                        quit(&s.ctx);
-                    }),
+                    activate: Box::new(|s: &mut Self| quit(&s.ctx)),
                     ..Default::default()
                 }
                 .into(),
@@ -169,7 +182,6 @@ mod platform {
             }
             let online = Arc::new(AtomicBool::new(true));
             let indicator = Indicator {
-                wayland,
                 ctx: cc.egui_ctx.clone(),
                 online: online.clone(),
             }
