@@ -31,7 +31,7 @@ Archive key fingerprint: `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. Fo
 
 1. Sign in with your pilot name or full Jabber ID and password. A short name uses `goonfleet.com`.
 2. Open **New conversation → Room**, enter `elysium` or a full room address, and click **Join room**.
-3. Press **Enter** to send. Type part of a nick and press **Tab** to address a pilot, or double-click their name in **Members** for a private message.
+3. Press **Enter** to send. Type part of a nick and press **Tab** to complete it. Press **Tab** again to cycle through room members with that prefix. Double-click a name in **Members** for a private message.
 4. Click a conversation to clear its alert outline and mention count. Open **Settings** to customize alerts, appearance, and logging.
 
 [![Gewnabber’s light theme with the bee icon, channel topic, inline chat, mention count and member list](docs/room.png)](docs/room.png)

@@ -29,6 +29,7 @@ struct Chat {
     mentions: usize,
     pending_roster: Option<(String, BTreeSet<String>)>,
     draft: String,
+    completion: Option<NickCompletion>,
     unread: usize,
     history_since: Option<i64>,
     lines: VecDeque<storage::Line>,
@@ -114,32 +115,62 @@ fn mentioned(text: &str, nick: &str) -> bool {
     })
 }
 
-fn complete_nick(draft: &mut String, caret: usize, nicks: &BTreeSet<String>) -> Option<usize> {
+struct NickCompletion {
+    start: usize,
+    prefix: String,
+    nick: String,
+}
+
+fn complete_nick(
+    draft: &mut String,
+    caret: usize,
+    nicks: &BTreeSet<String>,
+    cycle: &mut Option<NickCompletion>,
+) -> Option<usize> {
     let end = draft
         .char_indices()
         .nth(caret)
         .map_or(draft.len(), |(i, _)| i);
-    let start = draft[..end]
-        .trim_end_matches(|c: char| !c.is_whitespace())
-        .len();
-    let token = &draft[start..end];
-    let prefix = token.trim_start_matches(['@', '&']).to_lowercase();
-    if prefix.is_empty() {
-        return None;
-    }
-    let nick = nicks
-        .iter()
-        .find(|n| n.to_lowercase().starts_with(&prefix))?;
-    let replacement = format!("{nick}: ");
-    let tail = &draft[end..];
-    let suffix = tail.strip_prefix(':').unwrap_or(tail);
-    let stop = draft.len() - suffix.strip_prefix(' ').unwrap_or(suffix).len();
-    if draft[..start].chars().count() + replacement.chars().count() + draft[stop..].chars().count()
-        > 4096
-    {
-        return None;
-    }
+    let previous = cycle.take().filter(|c| {
+        draft.get(c.start..end).and_then(|s| s.strip_suffix(": ")) == Some(c.nick.as_str())
+    });
+    let (start, prefix, stop, last) = if let Some(c) = previous {
+        (c.start, c.prefix, end, Some(c.nick))
+    } else {
+        let start = draft[..end]
+            .trim_end_matches(|c: char| !c.is_whitespace())
+            .len();
+        let prefix = draft[start..end]
+            .trim_start_matches(['@', '&'])
+            .to_lowercase();
+        if prefix.is_empty() {
+            return None;
+        }
+        let tail = &draft[end..];
+        let suffix = tail.strip_prefix(':').unwrap_or(tail);
+        let stop = draft.len() - suffix.strip_prefix(' ').unwrap_or(suffix).len();
+        (start, prefix, stop, None)
+    };
+    let available =
+        4096usize.saturating_sub(draft[..start].chars().count() + draft[stop..].chars().count());
+    let matches =
+        |n: &&String| n.chars().count() + 2 <= available && n.to_lowercase().starts_with(&prefix);
+    let next = last
+        .as_ref()
+        .and_then(|last| {
+            use std::ops::Bound::{Excluded, Unbounded};
+            nicks
+                .range::<String, _>((Excluded(last), Unbounded))
+                .find(matches)
+        })
+        .or_else(|| nicks.iter().find(matches))?;
+    let replacement = format!("{next}: ");
     draft.replace_range(start..stop, &replacement);
+    *cycle = Some(NickCompletion {
+        start,
+        prefix,
+        nick: next.clone(),
+    });
     Some(draft[..start + replacement.len()].chars().count())
 }
 
@@ -399,6 +430,7 @@ impl App {
             mentions: 0,
             pending_roster: None,
             draft: String::new(),
+            completion: None,
             unread: 0,
             line_bytes: history.0.iter().map(storage::line_bytes).sum(),
             lines: history.0,
@@ -855,8 +887,12 @@ impl App {
                             && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id)
                             && let Some(cursor) = state.cursor.char_range()
                             && cursor.primary.index == cursor.secondary.index
-                            && let Some(pos) =
-                                complete_nick(&mut c.draft, cursor.primary.index, &c.nicks)
+                            && let Some(pos) = complete_nick(
+                                &mut c.draft,
+                                cursor.primary.index,
+                                &c.nicks,
+                                &mut c.completion,
+                            )
                         {
                             state
                                 .cursor
@@ -884,6 +920,9 @@ impl App {
                                 )
                                 .hint_text("Write a message..."),
                         );
+                        if response.changed() || !response.has_focus() {
+                            c.completion = None;
+                        }
                         send = action(ui, "Send", c.ready && !c.draft.trim().is_empty())
                             || (response.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter)));
@@ -958,6 +997,7 @@ impl App {
                 && self.command(Command::Send(c.jid.clone(), c.room, c.draft.clone()))
             {
                 self.chats[i].draft.clear();
+                self.chats[i].completion = None;
             }
         });
     }
@@ -1283,12 +1323,32 @@ mod tests {
     }
 
     #[test]
+    fn tab_cycles_the_typed_prefix_and_wraps_with_a_live_roster() {
+        let mut nicks = BTreeSet::from(["Sable".into(), "Shimmer".into(), "shiro".into()]);
+        let mut cycle = None;
+        let mut draft = "s".to_owned();
+        let mut tab = |draft: &mut String, nicks: &BTreeSet<String>| {
+            complete_nick(draft, draft.chars().count(), nicks, &mut cycle).unwrap();
+            draft.clone()
+        };
+        for expected in ["Sable: ", "Shimmer: ", "shiro: ", "Sable: "] {
+            assert_eq!(tab(&mut draft, &nicks), expected);
+        }
+        draft = "sHi".into();
+        for expected in ["Shimmer: ", "shiro: ", "Shimmer: "] {
+            assert_eq!(tab(&mut draft, &nicks), expected);
+        }
+        nicks.remove("Shimmer");
+        assert_eq!(tab(&mut draft, &nicks), "shiro: ");
+    }
+
+    #[test]
     fn tab_completes_unicode_at_caret_and_preserves_following_message() {
         let nicks = BTreeSet::from(["Éclair".into()]);
         let mut draft = "hey &éC: welcome".to_owned();
-        assert_eq!(complete_nick(&mut draft, 7, &nicks), Some(12));
+        assert_eq!(complete_nick(&mut draft, 7, &nicks, &mut None), Some(12));
         assert_eq!(draft, "hey Éclair: welcome");
-        assert_eq!(complete_nick(&mut draft, 3, &nicks), None);
+        assert_eq!(complete_nick(&mut draft, 3, &nicks, &mut None), None);
     }
 
     #[test]
