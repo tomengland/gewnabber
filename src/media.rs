@@ -38,6 +38,37 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PreviewSize {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+impl PreviewSize {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Standard => "Standard",
+            Self::Large => "Large",
+        }
+    }
+    fn dimensions(self, available: egui::Vec2) -> egui::Vec2 {
+        let (fraction, limit, height_fraction) = match self {
+            Self::Compact => (0.55, 520., 0.35),
+            Self::Standard => (0.82, 840., 0.55),
+            Self::Large => (1.0, 1200., 0.72),
+        };
+        egui::vec2(
+            (available.x * fraction)
+                .max(260.)
+                .min(available.x)
+                .min(limit),
+            (available.y * height_fraction).max(1.),
+        )
+    }
+}
+
 enum Content {
     Card(String, String),
     Gif(Arc<[u8]>, TextureHandle),
@@ -80,6 +111,7 @@ pub struct Media {
     fixture: Option<fn(&str, bool) -> Option<Preview>>,
     gifs: Mode,
     cards: Mode,
+    size: PreviewSize,
     cache: HashMap<String, Cached>,
     flight: Option<Flight>,
     player: Option<Player>,
@@ -93,6 +125,14 @@ pub struct Media {
 impl Media {
     pub fn saved() -> Self {
         Self {
+            size: crate::preference_file("preview-size")
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|v| {
+                    [PreviewSize::Compact, PreviewSize::Large]
+                        .into_iter()
+                        .find(|s| s.label() == v.trim())
+                })
+                .unwrap_or_default(),
             gifs: Mode::read("gif-previews"),
             cards: Mode::read("link-previews"),
             ..Self::default()
@@ -123,6 +163,23 @@ impl Media {
                 self.player = None;
                 self.clicked = None;
             }
+        }
+        let previous = self.size;
+        egui::ComboBox::from_label("Preview size")
+            .selected_text(self.size.label())
+            .show_ui(ui, |ui| {
+                for size in [
+                    PreviewSize::Compact,
+                    PreviewSize::Standard,
+                    PreviewSize::Large,
+                ] {
+                    ui.selectable_value(&mut self.size, size, size.label());
+                }
+            });
+        if self.size != previous
+            && crate::save_preference("preview-size", self.size.label()).is_none()
+        {
+            *notice = "Could not save preview size.".into();
         }
         ui.weak("Loading a preview contacts the linked site and shares your IP address.");
     }
@@ -261,96 +318,104 @@ impl Media {
                 .get(key)
                 .is_some_and(|c| matches!(c.content, Content::Evicted | Content::Unavailable));
             let expanded = !compact && mode != Mode::Off && (available || mode == Mode::Automatic);
-            let height = if !expanded {
-                22.
-            } else if gif {
-                118.
-            } else {
-                59.
-            };
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width().min(460.), height),
-                egui::Sense::hover(),
-            );
-            if !ui.is_rect_visible(rect) {
-                continue;
-            }
+            let bounds = self
+                .size
+                .dimensions(egui::vec2(ui.available_width(), ui.clip_rect().height()));
+            let pad = if expanded { 8 } else { 0 };
+            let width = (bounds.x - 2. * f32::from(pad)).max(1.);
             let mut load = false;
             let mut play = false;
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                if expanded {
-                    ui.painter()
-                        .rect_filled(rect, 6., ui.visuals().faint_bg_color);
-                }
-                ui.horizontal(|ui| {
-                    ui.add_space(4.);
-                    ui.hyperlink_to(domain, key).on_hover_text(key);
+            let tile = egui::Frame::new()
+                .fill(if expanded {
+                    ui.visuals().faint_bg_color
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .corner_radius(6)
+                .inner_margin(pad)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to(domain, key).on_hover_text(key);
+                        if mode == Mode::Off {
+                            return;
+                        }
+                        let content = self.cache.get(key).map(|c| &c.content);
+                        if matches!(content, Some(Content::Evicted))
+                            || (mode == Mode::Click && !available)
+                        {
+                            if ui
+                                .small_button(if gif { "Load GIF" } else { "Load preview" })
+                                .clicked()
+                            {
+                                self.clicked = Some(key.into());
+                            }
+                            load = self.clicked.as_deref() == Some(key);
+                        } else if matches!(content, None | Some(Content::GifLink)) {
+                            load = true;
+                        } else if matches!(content, Some(Content::Unavailable)) {
+                            ui.weak("Preview unavailable");
+                            if ui.small_button("Retry").clicked() {
+                                self.clicked = Some(key.into());
+                            }
+                            load = self.clicked.as_deref() == Some(key);
+                        }
+                    });
                     if mode == Mode::Off {
                         return;
                     }
-                    let content = self.cache.get(key).map(|c| &c.content);
-                    if matches!(content, Some(Content::Evicted))
-                        || (mode == Mode::Click && !available)
-                    {
-                        if ui
-                            .small_button(if gif { "Load GIF" } else { "Load preview" })
-                            .clicked()
-                        {
-                            self.clicked = Some(key.into());
-                        }
-                        load = self.clicked.as_deref() == Some(key);
-                    } else if matches!(content, None | Some(Content::GifLink)) {
-                        load = true;
-                    } else if matches!(content, Some(Content::Unavailable)) {
-                        ui.weak("Preview unavailable");
-                        if ui.small_button("Retry").clicked() {
-                            self.clicked = Some(key.into());
-                        }
-                        load = self.clicked.as_deref() == Some(key);
-                    }
-                });
-                if mode == Mode::Off {
-                    return;
-                }
-                if let Some(c) = self.cache.get_mut(key) {
-                    c.last_seen = self.frame;
-                    match &c.content {
-                        Content::Card(title, desc) => {
-                            ui.spacing_mut().item_spacing.y = 0.;
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(title).strong()).truncate(),
-                            )
-                            .on_hover_text(title);
-                            if !desc.is_empty() {
-                                ui.add(egui::Label::new(desc.as_str()).truncate())
-                                    .on_hover_text(desc);
+                    if let Some(c) = self.cache.get_mut(key) {
+                        match &c.content {
+                            Content::Card(title, desc) => {
+                                let font = match self.size {
+                                    PreviewSize::Compact => 14.,
+                                    PreviewSize::Standard => 16.,
+                                    PreviewSize::Large => 18.,
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(title).size(font + 2.).strong(),
+                                    )
+                                    .wrap(),
+                                );
+                                if !desc.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(desc).size(font))
+                                            .wrap(),
+                                    );
+                                }
                             }
-                        }
-                        Content::Gif(_, poster) => {
-                            let current = self
-                                .player
-                                .as_ref()
-                                .filter(|p| p.key == key)
-                                .map_or(poster, |p| &p.texture);
-                            let size = current.size_vec2();
-                            let scale = (ui.available_width() / size.x).min(90. / size.y).min(1.);
-                            play = ui
-                                .add(
+                            Content::Gif(_, poster) => {
+                                let current = self
+                                    .player
+                                    .as_ref()
+                                    .filter(|p| p.key == key)
+                                    .map_or(poster, |p| &p.texture);
+                                let size = current.size_vec2();
+                                let scale = (width / size.x).min(bounds.y / size.y).min(2.);
+                                let image = ui.add(
                                     egui::Image::new((current.id(), size * scale))
                                         .sense(egui::Sense::click()),
-                                )
-                                .clicked();
-                            if self.wanted.is_none()
-                                || self.player.as_ref().is_some_and(|p| p.key == key)
-                                || play
-                            {
-                                self.wanted = Some(key.into());
+                                );
+                                play = image.clicked();
+                                if ui.is_rect_visible(image.rect)
+                                    && (self.wanted.is_none()
+                                        || self.player.as_ref().is_some_and(|p| p.key == key)
+                                        || play)
+                                {
+                                    self.wanted = Some(key.into());
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-            });
+                });
+            if !ui.is_rect_visible(tile.response.rect) {
+                continue;
+            }
+            if let Some(c) = self.cache.get_mut(key) {
+                c.last_seen = self.frame;
+            }
             if load && self.active && self.flight.is_none() {
                 if let Some(wait) = self
                     .next_fetch
@@ -432,6 +497,85 @@ mod profile;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendered_previews_fit_the_chat_pane_and_resize() {
+        fn layout(width: f32, height: f32, size: PreviewSize) -> (egui::Vec2, usize) {
+            let ctx = egui::Context::default();
+            let poster = ctx.load_texture(
+                "fixture",
+                egui::ColorImage::new([640, 320], egui::Color32::WHITE),
+                Default::default(),
+            );
+            let id = poster.id();
+            let mut media = Media {
+                size,
+                ..Default::default()
+            };
+            let description = "The fleet route includes the inner planets and two outer observation points. Review each waypoint before departure.";
+            for (url, gif, content) in [
+                (
+                    "https://example.org/orbit.gif",
+                    true,
+                    Content::Gif(Arc::from([]), poster),
+                ),
+                (
+                    "https://example.org/route",
+                    false,
+                    Content::Card("Route notes".into(), description.into()),
+                ),
+            ] {
+                media.cache.insert(
+                    url.into(),
+                    Cached {
+                        content,
+                        gif,
+                        last_seen: 0,
+                    },
+                );
+            }
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        media.line(ui, "https://example.org/orbit.gif");
+                        media.line(ui, "https://example.org/route");
+                    });
+                },
+            );
+            let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+            let image = meshes
+                .iter()
+                .find_map(|s| match &s.primitive {
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(image.right() <= width && image.height() < height * 0.73);
+            assert!((image.width() / image.height() - 2.).abs() < 0.02);
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == description => Some(&t.galley),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(!text.elided && text.size().x <= width);
+            (image.size(), text.rows.len())
+        }
+        let (narrow, wrapped) = layout(300., 600., PreviewSize::Standard);
+        let (wide, lines) = layout(960., 740., PreviewSize::Standard);
+        assert!(wide.x > narrow.x * 2. && wrapped > lines);
+        assert!(layout(960., 740., PreviewSize::Large).0.x > wide.x);
+        assert!(layout(960., 740., PreviewSize::Compact).0.x < wide.x);
+    }
 
     #[test]
     fn previews_wait_for_permission_and_visibility() {

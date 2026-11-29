@@ -28,7 +28,7 @@ impl Animation {
         let src = self.screen.pixels_rgba();
         let w = src.width();
         let h = src.height();
-        let scale = (320.0 / w as f32).min(160.0 / h as f32).min(1.);
+        let scale = (768.0 / w as f32).min(480.0 / h as f32).min(1.);
         let size = [
             (w as f32 * scale).round().max(1.) as usize,
             (h as f32 * scale).round().max(1.) as usize,

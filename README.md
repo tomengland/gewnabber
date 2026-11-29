@@ -1,6 +1,6 @@
 # Gewnabber
 
-A lightweight, IRC-style Jabber client for Goonfleet.
+A lightweight, IRC-style Jabber client for Goonfleet. Watch GIFs and read URL previews inline as the conversation moves.
 
 ## How to install
 
@@ -34,16 +34,16 @@ Archive key fingerprint: `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. Fo
 3. Press **Enter** to send. Type part of a nick and press **Tab** to complete it. Press **Tab** again to cycle through room members with that prefix. Double-click a name in **Members** for a private message.
 4. Click a conversation to clear its alert outline and mention count. Open **Settings** to customize alerts, appearance, and logging.
 
-[![Gewnabber’s light theme with the bee icon, channel topic, inline chat, mention count and member list](docs/room.png)](docs/room.png)
+[![Gewnabber’s light theme with the bee icon, an orbital animation and a linked route preview in the chat](docs/room.png)](docs/room.png)
 
 *The screenshot shows a fictional fleet conversation.*
 
 ## Features
 
-- Inline GIFs and compact link cards with a title, destination domain, and description. Choose **Automatic**, **Click to load**, or **Off** separately for each in Settings. Loading a preview contacts the destination. Only visible previews load automatically. One GIF plays at a time, and chat logs store the original message and URL.
+- **Inline GIFs and URL previews** resize with the chat pane. Link cards show the destination, title, and description. In **Settings → Inline previews**, choose **Compact**, **Standard**, or **Large**, and set GIFs and cards independently to **Automatic**, **Click to load**, or **Off**. Loading a preview contacts the destination. Only visible previews load automatically. One GIF plays at a time, and chat logs store the original message and URL.
 
 - Inline messages with UTC timestamps, collapsible channel and member lists, and a foldable room topic.
-- Channel counts default to username mentions. Choose new messages, mentions, or both in **Settings ? Conversation alerts**.
+- Channel counts default to username mentions. Choose new messages, mentions, or both in **Settings → Conversation alerts**.
 - A slowly pulsing outline marks mentions and topic changes. Click the channel to clear it. Enable **Bring directorbot messages to the front** to reopen the app directly to a new directorbot DM. On Wayland the compositor decides whether to grant focus.
 - Light and dark themes, HiDPI text, and optional join and part messages.
 - Closing the window keeps you connected. Reopen or quit using the bee in the macOS menu bar, Windows notification area, or Linux tray. Linux desktops without a tray minimize to the task switcher. Linux and macOS also offer **Quit Gewnabber** in Settings.
