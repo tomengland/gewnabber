@@ -504,7 +504,7 @@ mod tests {
             let ctx = egui::Context::default();
             let poster = ctx.load_texture(
                 "fixture",
-                egui::ColorImage::new([640, 320], egui::Color32::WHITE),
+                egui::ColorImage::filled([640, 320], egui::Color32::WHITE),
                 Default::default(),
             );
             let id = poster.id();

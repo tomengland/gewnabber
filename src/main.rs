@@ -766,7 +766,7 @@ impl App {
                         let response = ui
                             .add_sized(
                                 [ui.available_width(), 24.],
-                                egui::SelectableLabel::new(self.selected == Some(i), label),
+                                egui::Button::selectable(self.selected == Some(i), label),
                             )
                             .on_hover_text(c.jid.to_string());
                         if ui.is_rect_visible(response.rect)
@@ -1261,6 +1261,9 @@ fn main() -> eframe::Result<()> {
     let _ = tokio_xmpp::rustls::crypto::ring::default_provider().install_default();
     #[cfg(target_os = "linux")]
     let mut retained: Option<session::Shared> = None;
+    #[cfg(target_os = "linux")]
+    let mut events =
+        winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
     loop {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
@@ -1279,133 +1282,141 @@ fn main() -> eframe::Result<()> {
                 .with_min_inner_size([660., 480.]),
             ..Default::default()
         };
-        eframe::run_native(
-            "Gewnabber",
-            options,
-            Box::new(|cc| {
-                #[cfg(target_os = "linux")]
-                if retained.is_none() {
-                    instance.attach(cc)?;
-                }
-                #[cfg(not(target_os = "linux"))]
+        let create: eframe::AppCreator = Box::new(|cc| {
+            #[cfg(target_os = "linux")]
+            if retained.is_none() {
                 instance.attach(cc)?;
-                let dark = preference_file("theme")
+            }
+            #[cfg(not(target_os = "linux"))]
+            instance.attach(cc)?;
+            let dark = preference_file("theme")
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .as_deref()
+                == Some("dark");
+            cc.egui_ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                cc.egui_ctx.style_mut_of(theme, |style| {
+                    let v = &mut style.visuals;
+                    if theme == egui::Theme::Light {
+                        v.panel_fill = Color32::WHITE;
+                        v.faint_bg_color = RAIL;
+                        v.override_text_color = Some(INK);
+                        v.window_fill = Color32::WHITE;
+                        v.extreme_bg_color = Color32::from_rgb(241, 244, 248);
+                        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(230, 235, 242);
+                        v.selection.bg_fill = Color32::from_rgb(212, 228, 253);
+                        v.selection.stroke.color = ACCENT;
+                    } else {
+                        v.panel_fill = Color32::from_rgb(23, 28, 36);
+                        v.faint_bg_color = Color32::from_rgb(33, 41, 52);
+                        v.override_text_color = Some(Color32::from_rgb(231, 237, 245));
+                        v.window_fill = v.faint_bg_color;
+                        v.extreme_bg_color = Color32::from_rgb(44, 54, 68);
+                        v.selection.bg_fill = Color32::from_rgb(50, 74, 105);
+                    }
+                    v.window_corner_radius = egui::CornerRadius::same(12);
+                    for widget in [
+                        &mut v.widgets.inactive,
+                        &mut v.widgets.hovered,
+                        &mut v.widgets.active,
+                    ] {
+                        widget.corner_radius = egui::CornerRadius::same(7);
+                    }
+                    style.spacing.item_spacing = egui::vec2(7., 5.);
+                    style.spacing.button_padding = egui::vec2(8., 4.);
+                });
+            }
+            let icon = app_icon();
+            let logo = cc.egui_ctx.load_texture(
+                "Gewnabber",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            );
+            #[cfg(target_os = "linux")]
+            if let Some(session) = &retained {
+                session.attach_window(cc, logo);
+                return Ok(Box::new(session.clone()));
+            }
+            let mut app = App {
+                #[cfg(unix)]
+                desktop: Some(desktop::Tray::install(cc)),
+                logo: Some(logo),
+                media: media::Media::saved(),
+                channel_counts: preference_file("channel-counts")
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|value| {
+                        ChannelCounts::OPTIONS
+                            .into_iter()
+                            .find(|mode| mode.label() == value.trim())
+                    })
+                    .unwrap_or_default(),
+                flash_mentions: read_flag("flash-mentions", true),
+                flash_topics: read_flag("flash-topics", true),
+                director: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_flag(
+                    "director-popup",
+                    false,
+                ))),
+                #[cfg(windows)]
+                notice: if tray::install(cc) {
+                    String::new()
+                } else {
+                    "Windows notification icon unavailable. Closing the window will quit Gewnabber."
+                        .into()
+                },
+                show_activity: preference_file("show-join-parts")
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .as_deref()
-                    == Some("dark");
-                cc.egui_ctx.set_theme(if dark {
-                    egui::Theme::Dark
-                } else {
-                    egui::Theme::Light
-                });
-                for theme in [egui::Theme::Light, egui::Theme::Dark] {
-                    cc.egui_ctx.style_mut_of(theme, |style| {
-                        let v = &mut style.visuals;
-                        if theme == egui::Theme::Light {
-                            v.panel_fill = Color32::WHITE;
-                            v.faint_bg_color = RAIL;
-                            v.override_text_color = Some(INK);
-                            v.window_fill = Color32::WHITE;
-                            v.extreme_bg_color = Color32::from_rgb(241, 244, 248);
-                            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(230, 235, 242);
-                            v.selection.bg_fill = Color32::from_rgb(212, 228, 253);
-                            v.selection.stroke.color = ACCENT;
-                        } else {
-                            v.panel_fill = Color32::from_rgb(23, 28, 36);
-                            v.faint_bg_color = Color32::from_rgb(33, 41, 52);
-                            v.override_text_color = Some(Color32::from_rgb(231, 237, 245));
-                            v.window_fill = v.faint_bg_color;
-                            v.extreme_bg_color = Color32::from_rgb(44, 54, 68);
-                            v.selection.bg_fill = Color32::from_rgb(50, 74, 105);
-                        }
-                        v.window_corner_radius = egui::CornerRadius::same(12);
-                        for widget in [
-                            &mut v.widgets.inactive,
-                            &mut v.widgets.hovered,
-                            &mut v.widgets.active,
-                        ] {
-                            widget.corner_radius = egui::CornerRadius::same(7);
-                        }
-                        style.spacing.item_spacing = egui::vec2(7., 5.);
-                        style.spacing.button_padding = egui::vec2(8., 4.);
-                    });
-                }
-                let icon = app_icon();
-                let logo = cc.egui_ctx.load_texture(
-                    "Gewnabber",
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [icon.width as usize, icon.height as usize],
-                        &icon.rgba,
-                    ),
-                    egui::TextureOptions::LINEAR,
-                );
-                #[cfg(target_os = "linux")]
-                if let Some(session) = &retained {
-                    session.attach_window(cc, logo);
-                    return Ok(Box::new(session.clone()));
-                }
-                let mut app = App {
-                    #[cfg(unix)]
-                    desktop: Some(desktop::Tray::install(cc)),
-                    logo: Some(logo),
-                    media: media::Media::saved(),
-                    channel_counts: preference_file("channel-counts")
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                        .and_then(|value| {
-                            ChannelCounts::OPTIONS
-                                .into_iter()
-                                .find(|mode| mode.label() == value.trim())
-                        })
-                        .unwrap_or_default(),
-                    flash_mentions: read_flag("flash-mentions", true),
-                    flash_topics: read_flag("flash-topics", true),
-                    director: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_flag(
-                        "director-popup",
-                        false,
-                    ))),
-                    #[cfg(windows)]
-                    notice: if tray::install(cc) {
-                        String::new()
-                    } else {
-                        "Windows notification icon unavailable. Closing the window will quit Gewnabber."
-                        .into()
-                    },
-                    show_activity: preference_file("show-join-parts")
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                        .as_deref()
-                        == Some("true"),
-                    ..Default::default()
-                };
-                if let Some(root) = preference_file("") {
-                    match storage::Storage::open(&root) {
-                        Ok(store) => {
-                            app.log_folder_edit = store.folder.display().to_string();
-                            app.storage = Some(store);
-                        }
-                        Err(err) => app.notice = format!("Channel storage unavailable: {err}"),
+                    == Some("true"),
+                ..Default::default()
+            };
+            if let Some(root) = preference_file("") {
+                match storage::Storage::open(&root) {
+                    Ok(store) => {
+                        app.log_folder_edit = store.folder.display().to_string();
+                        app.storage = Some(store);
                     }
+                    Err(err) => app.notice = format!("Channel storage unavailable: {err}"),
                 }
-                match storage::Login::load() {
-                    Ok(Some(login)) => {
-                        app.account = login.account;
-                        app.password = login.password;
-                        app.nick = login.nick;
-                        app.host = login.host;
-                        app.connect(&cc.egui_ctx);
-                        // The vault already holds this login. Only new manual credentials need saving.
-                        app.pending_login = None;
-                    }
-                    Err(err) => app.notice = format!("Saved sign-in unavailable: {err}"),
-                    Ok(None) => {}
+            }
+            match storage::Login::load() {
+                Ok(Some(login)) => {
+                    app.account = login.account;
+                    app.password = login.password;
+                    app.nick = login.nick;
+                    app.host = login.host;
+                    app.connect(&cc.egui_ctx);
+                    // The vault already holds this login. Only new manual credentials need saving.
+                    app.pending_login = None;
                 }
-                let session = session::background_app(app, &cc.egui_ctx)?;
-                #[cfg(target_os = "linux")]
-                {
-                    retained = Some(session.clone());
-                }
-                Ok(Box::new(session))
-            }),
-        )?;
+                Err(err) => app.notice = format!("Saved sign-in unavailable: {err}"),
+                Ok(None) => {}
+            }
+            let session = session::background_app(app, &cc.egui_ctx)?;
+            #[cfg(target_os = "linux")]
+            {
+                retained = Some(session.clone());
+            }
+            Ok(Box::new(session))
+        });
+        #[cfg(not(target_os = "linux"))]
+        eframe::run_native("Gewnabber", options, create)?;
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+            let mut window = eframe::create_native("Gewnabber", options, create, &events);
+            events.run_app_on_demand(&mut window)?;
+        }
+        #[cfg(target_os = "linux")]
+        if desktop::waiting_for_window() {
+            desktop::finish_window_close(&mut events)?;
+        }
         #[cfg(target_os = "linux")]
         if desktop::wait_for_open() {
             continue;
@@ -1666,7 +1677,15 @@ mod tests {
                 })
                 .expect("Settings should render its appearance controls");
             assert_eq!(title.pixels_per_point, scale);
-            ctx.fonts(|fonts| assert!(fonts.image().pixels.iter().any(|&a| a > 0.0 && a < 1.0)));
+            ctx.fonts(|fonts| {
+                assert!(
+                    fonts
+                        .image()
+                        .pixels
+                        .iter()
+                        .any(|pixel| (1..255).contains(&pixel.a()))
+                )
+            });
         }
     }
 

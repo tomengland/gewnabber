@@ -1,4 +1,5 @@
 """Exercise the shipped X11 binary against an isolated StatusNotifier host."""
+import re
 import json
 import os
 import subprocess
@@ -57,7 +58,11 @@ app_env = {**os.environ, "XDG_CONFIG_HOME": os.environ["RUNNER_TEMP"]}
 with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
     try:
         wait_for(lambda: bus.name_has_owner(WATCHER))
-        with subprocess.Popen([binary], env=app_env) as app:
+        trace_path = Path(os.environ["RUNNER_TEMP"]) / "tray-wayland-trace.log"
+        if "--native-close" in sys.argv:
+            app_env["WAYLAND_DEBUG"] = "client"
+        with trace_path.open("w") as trace, subprocess.Popen(
+                [binary], env=app_env, stderr=trace if "--native-close" in sys.argv else None) as app:
             try:
                 name = wait_for(lambda: next((n for n in bus.list_names()
                                     if n.startswith(f"org.kde.StatusNotifierItem-{app.pid}-")), None))
@@ -84,6 +89,13 @@ with subprocess.Popen([sys.executable, __file__, "--watcher"]) as watcher:
                         window = wait_for(native_window)
                         subprocess.run(["swaymsg", f"[con_id={window}]", "kill"], check=True)
                         wait_for(lambda: not native_window())
+                        # An unmapped role can still show up as an unknown app in the dock.
+                        def roles_released():
+                            log = trace_path.read_text(errors="replace")
+                            created = re.findall(r"get_toplevel\(new id xdg_toplevel[@#](\d+)", log)
+                            destroyed = re.findall(r"xdg_toplevel[@#](\d+)\.destroy\(", log)
+                            return bool(created) and sorted(created) == sorted(destroyed)
+                        wait_for(roles_released)
                         assert app.poll() is None
 
                     close_native()

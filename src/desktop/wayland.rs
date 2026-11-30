@@ -105,12 +105,6 @@ pub fn activate(provided: Option<String>) {
 }
 pub fn remove() {
     if let Some(window) = WINDOW.lock().unwrap().take() {
-        // winit defers surface destruction until its event loop next runs.
-        // Unmap after the final paint, before the main thread sleeps in the tray.
-        if super::waiting_for_window() {
-            window.surface.attach(None, 0, 0);
-            window.surface.commit();
-        }
         if let Some(protocol) = window.protocol {
             protocol.destroy();
         }

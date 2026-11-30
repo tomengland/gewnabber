@@ -264,3 +264,25 @@ pub use wayland::remove as remove_wayland;
 pub extern "C" fn gewnabber_disconnect() {
     crate::network::disconnect();
 }
+
+// winit defers Wayland toplevel destruction until the event loop runs again.
+// Finish that work before sleeping in the tray, so the shell drops the dock entry.
+#[cfg(target_os = "linux")]
+pub fn finish_window_close(
+    events: &mut winit::event_loop::EventLoop<eframe::UserEvent>,
+) -> eframe::Result<()> {
+    use winit::{
+        application::ApplicationHandler, event::WindowEvent, event_loop::ActiveEventLoop,
+        platform::run_on_demand::EventLoopExtRunOnDemand, window::WindowId,
+    };
+    struct Closing;
+    impl ApplicationHandler<eframe::UserEvent> for Closing {
+        fn resumed(&mut self, _: &ActiveEventLoop) {}
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            events.exit();
+        }
+    }
+    events.run_app_on_demand(&mut Closing)?;
+    Ok(())
+}

@@ -40,6 +40,6 @@ impl Animation {
                 pixels.push(Color32::from_rgba_unmultiplied(p.r, p.g, p.b, p.a));
             }
         }
-        Some((ColorImage { size, pixels }, delay))
+        Some((ColorImage::new(size, pixels), delay))
     }
 }
