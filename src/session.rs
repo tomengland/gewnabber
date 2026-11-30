@@ -32,6 +32,10 @@ impl Shared {
 }
 
 impl eframe::App for Shared {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        limit_texture_size(input);
+    }
+
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "linux")]
         {
@@ -51,6 +55,14 @@ impl eframe::App for Shared {
     }
 }
 
+pub(crate) fn limit_texture_size(input: &mut egui::RawInput) {
+    // egui sizes its font atlas from the renderer's largest supported texture.
+    // Our inline images and icon fit within 2048 even on high-DPI displays.
+    if let Some(side) = &mut input.max_texture_side {
+        *side = (*side).min(2048);
+    }
+}
+
 pub fn background_app(app: crate::App, ctx: &egui::Context) -> std::io::Result<Shared> {
     let (wake, rx) = sync_channel::<()>(1);
     let shared = Shared(Arc::new(SessionState {
@@ -62,10 +74,32 @@ pub fn background_app(app: crate::App, ctx: &egui::Context) -> std::io::Result<S
     std::thread::Builder::new()
         .name("chat-session".into())
         .spawn(move || {
-            while rx.recv().is_ok() {
+            let mut retry_at: Option<std::time::Instant> = None;
+            loop {
+                if let Some(next) = retry_at {
+                    let wait = next.saturating_duration_since(std::time::Instant::now());
+                    if matches!(
+                        rx.recv_timeout(wait),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    ) {
+                        break;
+                    }
+                } else if rx.recv().is_err() {
+                    break;
+                }
                 let Some(state) = weak.upgrade() else { break };
                 let ctx = state.window.lock().unwrap().clone();
-                state.app.lock().unwrap().drain_updates(&ctx);
+                let mut app = state.app.lock().unwrap();
+                app.drain_updates(&ctx);
+                if app
+                    .retry_at
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    let jid = app.account.parse().expect("validated session JID");
+                    app.notice = "Reconnecting...".into();
+                    app.start_attempt(jid, &ctx);
+                }
+                retry_at = app.retry_at;
                 ctx.request_repaint();
             }
         })?;

@@ -48,6 +48,7 @@ Archive key fingerprint: `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. Fo
 - Light and dark themes, HiDPI text, and optional join and part messages.
 - Closing the window keeps you connected. Reopen or quit using the bee in the macOS menu bar, Windows notification area, or Linux tray. Linux desktops without a tray minimize to the task switcher. Linux and macOS also offer **Quit Gewnabber** in Settings.
 - Optional automatic sign-in through the system credential store and automatic room rejoin.
+- After a network loss, Gewnabber retries in the background five seconds after each failed connection attempt. It uses the current session password, preserves drafts, and rejoins open rooms. Signing out or quitting stops retries.
 - Optional SQLite logs for rooms and private messages. Choose a folder and keep 2,000 lines, 5,000 lines, or everything per conversation.
 - Bounded scrollback of up to 200 lines and 64 KiB per buffer, across up to 32 open conversations.
 

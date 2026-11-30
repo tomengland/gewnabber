@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_xmpp::{
     Client, Event, Stanza,
-    connect::DnsConfig,
+    connect::{DnsConfig, ServerConnector, StartTlsServerConnector},
     jid::{BareJid, FullJid, Jid},
     parsers::{
         disco::{DiscoItemsQuery, DiscoItemsResult},
@@ -35,6 +35,7 @@ pub enum LineSource {
 pub enum Update {
     Online,
     Rejoin,
+    Retry(String),
     End(String),
     Presence {
         room: BareJid,
@@ -69,6 +70,44 @@ struct Shutdown {
 }
 
 static SHUTDOWN: std::sync::Mutex<Option<Shutdown>> = std::sync::Mutex::new(None);
+
+// Client normally retries failed transport connections internally with exponential
+// backoff. Surface the first failure so the session owns the retry timer.
+#[derive(Debug, Clone)]
+struct Transport {
+    connector: StartTlsServerConnector,
+    failed: mpsc::Sender<String>,
+    online: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ServerConnector for Transport {
+    type Stream = <StartTlsServerConnector as ServerConnector>::Stream;
+
+    async fn connect(
+        &self,
+        jid: &Jid,
+        ns: &'static str,
+        timeouts: tokio_xmpp::xmlstream::Timeouts,
+    ) -> Result<
+        (
+            tokio_xmpp::xmlstream::PendingFeaturesRecv<Self::Stream>,
+            sasl::common::ChannelBinding,
+        ),
+        tokio_xmpp::Error,
+    > {
+        if self.online.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = self
+                .failed
+                .try_send("The Jabber connection was interrupted.".into());
+            return std::future::pending().await;
+        }
+        let result = self.connector.connect(jid, ns, timeouts).await;
+        if let Err(err) = &result {
+            let _ = self.failed.try_send(err.to_string());
+        }
+        result
+    }
+}
 
 pub fn disconnect() {
     let current = SHUTDOWN.lock().unwrap().take();
@@ -107,11 +146,23 @@ pub fn start(
                     }
                 };
                 let bot = format!("directorbot@{}", jid.domain());
-                let mut client = Client::new_starttls(jid, password, dns, Default::default());
+                let (failed, mut failures) = mpsc::channel(1);
+                let online = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let transport = Transport {
+                    connector: dns.into(),
+                    failed,
+                    online: online.clone(),
+                };
+                let mut client =
+                    Client::new_with_connector(jid, password, transport, Default::default());
                 let result = tokio::select! {
                     biased;
                     _ = stopping => Ok(()),
-                    result = run(&mut client, rx, &feed, &bot, &director) => result,
+                    Some(reason) = failures.recv() => {
+                        feed.post(Update::Retry(reason)).await;
+                        return;
+                    }
+                    result = run(&mut client, rx, &feed, &bot, &director, &online) => result,
                 };
                 if let Err(reason) = result {
                     feed.post(Update::End(reason)).await;
@@ -126,6 +177,7 @@ pub fn start(
             }),
             Err(err) => {
                 let _ = feed.0.blocking_send(Update::End(err.to_string()));
+                crate::session::wake_session(&feed.1);
                 feed.1.request_repaint();
             }
         }
@@ -137,7 +189,7 @@ pub fn start(
 async fn transmit(client: &mut Client, stanza: Stanza) -> Result<(), String> {
     tokio::time::timeout(Duration::from_secs(20), client.send_stanza(stanza))
         .await
-        .map_err(|_| "Sending timed out. Sign in again.".to_owned())?
+        .map_err(|_| "Sending timed out.".to_owned())?
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -148,6 +200,7 @@ async fn run(
     feed: &Feed,
     bot: &str,
     director: &std::sync::atomic::AtomicBool,
+    connected: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
     let mut online = false;
     let deadline = tokio::time::sleep(Duration::from_secs(35));
@@ -155,12 +208,24 @@ async fn run(
     let idle = Duration::from_secs(60);
     let mut probing = false;
     let mut probe_id = 0u64;
+    // Monotonic timers can pause during suspend. Check wall time as well so a
+    // half-open laptop connection gets probed promptly after resume.
+    let mut wake_check = tokio::time::interval(Duration::from_secs(5));
+    wake_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_check = std::time::SystemTime::now();
     loop {
         tokio::select! {
+            _ = wake_check.tick() => {
+                let now = std::time::SystemTime::now();
+                if online && now.duration_since(last_check).unwrap_or_default() > Duration::from_secs(10) {
+                    deadline.as_mut().reset(tokio::time::Instant::now());
+                }
+                last_check = now;
+            }
             _ = &mut deadline => {
                 if !online { return Err("Connection timed out. Check your server and try again.".into()); }
                 if probing {
-                    return Err("Connection lost: the Jabber server stopped responding. Sign in again.".into());
+                    return Err("The Jabber server stopped responding.".into());
                 }
                 probe_id += 1;
                 transmit(client, Iq::from_get(format!("connection-{probe_id}"), tokio_xmpp::parsers::ping::Ping).into()).await?;
@@ -195,6 +260,7 @@ async fn run(
                     None => return Err("The server closed the connection.".into()),
                     Some(Event::Disconnected(e)) => return Err(e.to_string()),
                     Some(Event::Online { resumed, .. }) => {
+                        connected.store(true, std::sync::atomic::Ordering::Relaxed);
                         if !resumed {
                             transmit(client, Presence::available().into()).await?;
                             if online { feed.post(Update::Rejoin).await; }

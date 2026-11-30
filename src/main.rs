@@ -37,6 +37,8 @@ struct Chat {
     unread: usize,
     history_since: Option<i64>,
     lines: VecDeque<storage::Line>,
+    text_heights: VecDeque<f32>,
+    text_layout: (f32, f32),
     line_bytes: usize,
 }
 impl Chat {
@@ -57,8 +59,10 @@ impl Chat {
                 break;
             };
             self.line_bytes -= storage::line_bytes(&old);
+            self.text_heights.pop_front();
         }
         self.lines.push_back(line);
+        self.text_heights.push_back(0.);
     }
     fn sidebar_label(&self, counts: ChannelCounts) -> String {
         let mut label = self.label();
@@ -109,7 +113,10 @@ struct App {
     logo: Option<egui::TextureHandle>,
     account: String,
     password: String,
-    pending_login: Option<storage::Login>,
+    session_login: Option<storage::Login>,
+    save_login: bool,
+    established: bool,
+    retry_at: Option<std::time::Instant>,
     manual_sign_in: bool,
     storage: Option<storage::Storage>,
     log_folder_edit: String,
@@ -424,20 +431,26 @@ impl App {
         self.chats.clear();
         self.media.clear();
         self.selected = None;
-        self.session = Some(network::start(
-            jid,
-            self.password.clone(),
-            self.host.trim().into(),
-            ctx.clone(),
-            self.director.clone(),
-        ));
-        let password = std::mem::take(&mut self.password);
-        self.pending_login = (!self.manual_sign_in).then(|| storage::Login {
+        self.established = false;
+        self.save_login = !self.manual_sign_in;
+        self.session_login = Some(storage::Login {
             account: self.account.clone(),
             host: self.host.trim().into(),
             nick: self.nick.clone(),
-            password,
+            password: std::mem::take(&mut self.password),
         });
+        self.start_attempt(jid, ctx);
+    }
+    fn start_attempt(&mut self, jid: BareJid, ctx: &egui::Context) {
+        let login = self.session_login.as_ref().unwrap();
+        self.retry_at = None;
+        self.session = Some(network::start(
+            jid,
+            login.password.clone(),
+            login.host.clone(),
+            ctx.clone(),
+            self.director.clone(),
+        ));
     }
     fn command(&mut self, cmd: Command) -> bool {
         if self
@@ -487,6 +500,8 @@ impl App {
             completion: None,
             unread: 0,
             line_bytes: history.0.iter().map(storage::line_bytes).sum(),
+            text_heights: vec![0.; history.0.len()].into(),
+            text_layout: (0., 0.),
             lines: history.0,
             history_since: history.1,
         });
@@ -524,7 +539,15 @@ impl App {
                     return;
                 }
                 self.online = true;
-                if let Some(login) = self.pending_login.take() {
+                self.notice.clear();
+                if self.established {
+                    self.update_event(Update::Rejoin);
+                    return;
+                }
+                self.established = true;
+                if self.save_login
+                    && let Some(login) = &self.session_login
+                {
                     if let Err(err) = login.save() {
                         self.notice = format!(
                             "Connected. Could not save sign-in in the system credential store: {err}"
@@ -567,10 +590,17 @@ impl App {
                     self.command(join);
                 }
             }
-            Update::End(reason) => {
-                self.pending_login = None;
+            Update::End(reason) if self.established => self.update_event(Update::Retry(reason)),
+            Update::Retry(reason) => {
                 self.online = false;
                 self.session = None;
+                self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                self.notice = format!("{reason} Reconnecting in 5 seconds.");
+            }
+            Update::End(reason) => {
+                self.online = false;
+                self.session = None;
+                self.session_login = None;
                 self.notice = reason;
             }
             Update::Notice(s) => self.notice = s,
@@ -782,8 +812,10 @@ impl App {
                                 (2., red),
                                 egui::StrokeKind::Inside,
                             );
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(40));
+                            if ui.input(|i| i.focused) {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(40));
+                            }
                         }
                         if response.clicked() {
                             c.mentions = 0;
@@ -795,9 +827,9 @@ impl App {
                 });
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            if self.session.is_some()
+            if self.session_login.is_some()
                 && ui
-                    .button(if self.online {
+                    .button(if self.established {
                         "Sign out"
                     } else {
                         "Cancel connection"
@@ -806,7 +838,9 @@ impl App {
             {
                 network::disconnect();
                 self.session = None;
-                self.pending_login = None;
+                self.session_login = None;
+                self.established = false;
+                self.retry_at = None;
                 self.online = false;
                 self.notice.clear();
                 if let Err(err) = storage::Login::forget() {
@@ -827,6 +861,8 @@ impl App {
                 ui,
                 if self.online {
                     "Connected"
+                } else if self.established {
+                    "Reconnecting"
                 } else if self.session.is_some() {
                     "Connecting"
                 } else {
@@ -1016,7 +1052,14 @@ impl App {
                             });
                         }
                         ui.spacing_mut().item_spacing.y = 3.;
-                        for (time, sender, body) in &c.lines {
+                        let layout = (ui.available_width(), ui.ctx().pixels_per_point());
+                        if c.text_layout != layout {
+                            c.text_heights.iter_mut().for_each(|height| *height = 0.);
+                            c.text_layout = layout;
+                        }
+                        for ((time, sender, body), height) in
+                            c.lines.iter().zip(&mut c.text_heights)
+                        {
                             let Some(sender) = sender else {
                                 if self.show_activity {
                                     ui.label(
@@ -1027,6 +1070,17 @@ impl App {
                                 }
                                 continue;
                             };
+                            // Reuse the measured height above and below the viewport so
+                            // egui can release those messages' glyph meshes between frames.
+                            let top = ui.next_widget_position().y;
+                            if *height > 0.
+                                && (top > ui.clip_rect().bottom()
+                                    || top + *height < ui.clip_rect().top())
+                            {
+                                ui.allocate_space(egui::vec2(0., *height));
+                                self.media.line(ui, body);
+                                continue;
+                            }
                             let mut line = egui::text::LayoutJob::default();
                             for (part, gap, font, color) in [
                                 (time.as_str(), 0., egui::FontId::monospace(12.), muted(ui)),
@@ -1053,8 +1107,11 @@ impl App {
                                     },
                                 );
                             }
-                            ui.add(egui::Label::new(line).wrap())
-                                .on_hover_text(format!("{time} UTC"));
+                            *height = ui
+                                .add(egui::Label::new(line).wrap())
+                                .on_hover_text(format!("{time} UTC"))
+                                .rect
+                                .height();
                             self.media.line(ui, body);
                         }
                     });
@@ -1225,7 +1282,9 @@ impl eframe::App for App {
                     ui.colored_label(ui.visuals().error_fg_color, &self.notice);
                     ui.separator();
                 }
-                if !self.online {
+                if (self.established || self.retry_at.is_some()) && !self.online {
+                    ui.heading("Reconnecting to Jabber");
+                } else if !self.online {
                     self.login(ui);
                 } else if let Some(i) = self.selected {
                     self.conversation(ui, i);
@@ -1393,7 +1452,7 @@ fn main() -> eframe::Result<()> {
                     app.host = login.host;
                     app.connect(&cc.egui_ctx);
                     // The vault already holds this login. Only new manual credentials need saving.
-                    app.pending_login = None;
+                    app.save_login = false;
                 }
                 Err(err) => app.notice = format!("Saved sign-in unavailable: {err}"),
                 Ok(None) => {}
@@ -1618,6 +1677,39 @@ mod tests {
         assert_eq!(app.chats[0].lines.back().unwrap().2, "204");
         assert!(!app.chats[0].ready);
     }
+    #[test]
+    fn dropped_session_keeps_draft_and_rejoins_once_from_last_message() {
+        let mut app = App {
+            established: true,
+            online: true,
+            nick: "Pilot".into(),
+            ..Default::default()
+        };
+        let room = app
+            .chat(address("fleet", "conference.example.org").unwrap(), true)
+            .unwrap();
+        app.chats[room].draft = "half written".into();
+        app.chats[room].history_since = Some(42);
+        app.chats[room].ready = true;
+        let before = std::time::Instant::now();
+        app.update_event(Update::End("Connection closed.".into()));
+        assert!(!app.online);
+        assert!(app.retry_at.unwrap() >= before + std::time::Duration::from_secs(5));
+        let (commands, mut outgoing) = tokio::sync::mpsc::channel(32);
+        let (_tx, updates) = tokio::sync::mpsc::channel(128);
+        app.session = Some(Session { commands, updates });
+        app.retry_at = None;
+        app.update_event(Update::Online);
+        app.update_event(Update::Online);
+        assert!(app.online && !app.chats[room].ready);
+        assert_eq!(app.chats[room].draft, "half written");
+        assert!(matches!(
+            outgoing.try_recv(),
+            Ok(Command::Join(_, Some(42)))
+        ));
+        assert!(outgoing.try_recv().is_err());
+    }
+
     #[test]
     fn hidden_session_drains_bursts_and_rejoins_after_stream_reset() {
         let ctx = egui::Context::default();

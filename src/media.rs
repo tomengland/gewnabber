@@ -479,7 +479,11 @@ impl Media {
                 }
             }
             if let Some((image, delay)) = next {
-                player.texture.set(image, egui::TextureOptions::LINEAR);
+                // All frames use the GIF canvas dimensions. Update the existing
+                // GPU allocation instead of redefining it on every frame.
+                player
+                    .texture
+                    .set_partial([0, 0], image, egui::TextureOptions::LINEAR);
                 player.due = now + delay;
                 player.frames += 1;
             } else {

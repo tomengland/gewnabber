@@ -49,6 +49,7 @@ fn fixture(_: &str, gif: bool) -> Option<Preview> {
 struct Profile {
     app: crate::App,
     start: Instant,
+    duration: Duration,
     #[cfg(windows)]
     hwnd: isize,
     hid: bool,
@@ -58,6 +59,7 @@ struct Profile {
 }
 impl eframe::App for Profile {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        crate::session::limit_texture_size(input);
         let t = self.start.elapsed().as_secs_f32();
         input.focused = !(8.0..9.0).contains(&t);
         if (1.0..7.0).contains(&t) {
@@ -105,7 +107,7 @@ impl eframe::App for Profile {
         if t >= 9.1 {
             self.restored = true;
         }
-        if t >= 11.0 {
+        if self.start.elapsed() >= self.duration {
             assert!(self.hid && self.restored && self.animated);
             assert!(self.cache_peak > 4 * 1024 * 1024 && self.cache_peak <= CACHE_LIMIT);
             println!(
@@ -162,6 +164,13 @@ fn native_preview_memory() {
             Ok(Box::new(Profile {
                 app,
                 start: Instant::now(),
+                duration: Duration::from_secs(
+                    std::env::var("GEWNABBER_PROFILE_SECONDS")
+                        .ok()
+                        .and_then(|seconds| seconds.parse::<u64>().ok())
+                        .unwrap_or(11)
+                        .max(11),
+                ),
                 #[cfg(windows)]
                 hwnd: w.hwnd.get(),
                 hid: false,

@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "gewnabber"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "cc",
  "chrono",
@@ -1418,6 +1418,7 @@ dependencies = [
  "linkify",
  "raw-window-handle",
  "rusqlite",
+ "sasl",
  "scraper",
  "serde",
  "serde_json",
