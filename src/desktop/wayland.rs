@@ -13,7 +13,7 @@ use wayland_protocols::xdg::activation::v1::client::{
 
 struct Activation {
     queue: EventQueue<TokenState>,
-    protocol: XdgActivationV1,
+    protocol: Option<XdgActivationV1>,
     surface: WlSurface,
 }
 static WINDOW: Mutex<Option<Activation>> = Mutex::new(None);
@@ -73,9 +73,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
     let Ok((globals, queue)) = registry_queue_init::<TokenState>(&conn) else {
         return;
     };
-    let Ok(protocol) = globals.bind(&queue.handle(), 1..=1, ()) else {
-        return;
-    };
+    let protocol = globals.bind(&queue.handle(), 1..=1, ()).ok();
     *WINDOW.lock().unwrap() = Some(Activation {
         protocol,
         queue,
@@ -86,10 +84,11 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
 pub fn activate(provided: Option<String>) {
     let mut guard = WINDOW.lock().unwrap();
     let Some(window) = guard.as_mut() else { return };
+    let Some(protocol) = &window.protocol else {
+        return;
+    };
     let token = provided.or_else(|| {
-        let request = window
-            .protocol
-            .get_activation_token(&window.queue.handle(), ());
+        let request = protocol.get_activation_token(&window.queue.handle(), ());
         request.set_app_id("gewnabber".into());
         request.set_surface(&window.surface);
         request.commit();
@@ -100,13 +99,21 @@ pub fn activate(provided: Option<String>) {
         result.0
     });
     if let Some(token) = token {
-        window.protocol.activate(token, &window.surface);
+        protocol.activate(token, &window.surface);
         let _ = window.queue.flush();
     }
 }
 pub fn remove() {
     if let Some(window) = WINDOW.lock().unwrap().take() {
-        window.protocol.destroy();
+        // winit defers surface destruction until its event loop next runs.
+        // Unmap after the final paint, before the main thread sleeps in the tray.
+        if super::waiting_for_window() {
+            window.surface.attach(None, 0, 0);
+            window.surface.commit();
+        }
+        if let Some(protocol) = window.protocol {
+            protocol.destroy();
+        }
         let _ = window.queue.flush();
     }
 }
