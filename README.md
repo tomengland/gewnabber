@@ -45,6 +45,7 @@ Archive key fingerprint: `8829 7F6B 0356 C681 EBD9 33AC EED3 EC8B 119A 1EAB`. Fo
 - Inline messages with UTC timestamps, collapsible channel and member lists, and a foldable room topic.
 - Channel counts default to username mentions. Choose new messages, mentions, or both in **Settings → Conversation alerts**.
 - A slowly pulsing outline marks mentions and topic changes. Click the channel to clear it. Enable **Bring directorbot messages to the front** to reopen the app directly to a new directorbot DM. On Wayland the compositor decides whether to grant focus.
+- When another member starts a room message with `!bping all`, Gewnabber brings that room to the front. This is enabled by default and can be turned off under **Conversation alerts**.
 - Light and dark themes, HiDPI text, and optional join and part messages.
 - Closing the window keeps you connected. Reopen or quit using the bee in the macOS menu bar, Windows notification area, or Linux tray. Linux desktops without a tray minimize to the task switcher. Linux and macOS also offer **Quit Gewnabber** in Settings.
 - Optional automatic sign-in through the system credential store and automatic room rejoin.

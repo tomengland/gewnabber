@@ -26,10 +26,17 @@ pub enum Command {
 pub enum LineSource {
     Direct,
     DirectorPing,
+    RoomPing,
     Private,
     Room,
     LiveOccupant,
     RoomHistory,
+}
+
+#[derive(Default)]
+pub struct PopupSettings {
+    pub director: std::sync::atomic::AtomicBool,
+    pub room_ping: std::sync::atomic::AtomicBool,
 }
 
 pub enum Update {
@@ -122,7 +129,8 @@ pub fn start(
     password: String,
     host: String,
     ctx: egui::Context,
-    director: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    nick: String,
+    popups: std::sync::Arc<PopupSettings>,
 ) -> Session {
     let (commands, rx) = mpsc::channel(32);
     let (tx, updates) = mpsc::channel(128);
@@ -162,7 +170,7 @@ pub fn start(
                         feed.post(Update::Retry(reason)).await;
                         return;
                     }
-                    result = run(&mut client, rx, &feed, &bot, &director, &online) => result,
+                    result = run(&mut client, rx, &feed, &bot, &nick, &popups, &online) => result,
                 };
                 if let Err(reason) = result {
                     feed.post(Update::End(reason)).await;
@@ -199,7 +207,8 @@ async fn run(
     mut rx: mpsc::Receiver<Command>,
     feed: &Feed,
     bot: &str,
-    director: &std::sync::atomic::AtomicBool,
+    nick: &str,
+    popups: &PopupSettings,
     connected: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
     let mut online = false;
@@ -279,8 +288,8 @@ async fn run(
                         {
                             feed.post(Update::Topic(from.to_bare(), subject.chars().take(4096).collect(), !delayed(m))).await;
                         }
-                        if let Some(update) = incoming(stanza, bot, director.load(std::sync::atomic::Ordering::Relaxed)) {
-                            if matches!(update, Update::Line(_, LineSource::DirectorPing, _, _)) {
+                        if let Some(update) = incoming(stanza, bot, nick, popups) {
+                            if matches!(update, Update::Line(_, LineSource::DirectorPing | LineSource::RoomPing, _, _)) {
                                 #[cfg(windows)]
                                 crate::instance::restore_primary();
                                 #[cfg(unix)]
@@ -295,14 +304,27 @@ async fn run(
     }
 }
 
-fn incoming(stanza: Stanza, bot: &str, popup: bool) -> Option<Update> {
-    let activate = popup
+fn incoming(stanza: Stanza, bot: &str, nick: &str, popups: &PopupSettings) -> Option<Update> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let activate = popups.director.load(Relaxed)
         && matches!(&stanza, Stanza::Message(m)
         if matches!(m.type_, MessageType::Chat | MessageType::Normal)
         && !delayed(m) && m.from.as_ref().is_some_and(|j| j.to_bare().as_str() == bot));
     let mut update = interpret(stanza)?;
     if activate && let Update::Line(_, source @ LineSource::Direct, _, _) = &mut update {
         *source = LineSource::DirectorPing;
+    } else if let Update::Line(_, source @ LineSource::LiveOccupant, sender, body) = &mut update
+        && sender.as_str() != nick
+        && popups.room_ping.load(Relaxed)
+    {
+        let mut words = body.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("!bping"))
+            && words.next().is_some_and(|w| w.eq_ignore_ascii_case("all"))
+        {
+            *source = LineSource::RoomPing;
+        }
     }
     Some(update)
 }
@@ -406,9 +428,17 @@ mod tests {
         let bot = "directorbot@example.org";
         let mut message = Message::chat(None).with_body(String::new().into(), "ping".into());
         message.from = Some("directorbot@example.org/bridge".parse().unwrap());
-        let opens = |m: Message, enabled| {
+        let opens = |m: Message, enabled: bool| {
             matches!(
-                incoming(m.into(), bot, enabled),
+                incoming(
+                    m.into(),
+                    bot,
+                    "Pilot",
+                    &PopupSettings {
+                        director: enabled.into(),
+                        ..Default::default()
+                    }
+                ),
                 Some(Update::Line(_, LineSource::DirectorPing, _, _))
             )
         };
@@ -425,6 +455,38 @@ mod tests {
         message.from = Some("directorbot@other.example".parse().unwrap());
         assert!(!opens(message, true));
     }
+    #[test]
+    fn live_bping_all_opens_the_originating_room() {
+        let room: BareJid = "fleet@conference.example.org".parse().unwrap();
+        let message = |body: &str| {
+            let mut m = Message::groupchat(None).with_body(String::new().into(), body.into());
+            m.from = Some(room.with_resource_str("Other").unwrap().into());
+            m
+        };
+        let opens = |m: Message, nick, enabled: bool| {
+            let settings = PopupSettings {
+                room_ping: enabled.into(),
+                ..Default::default()
+            };
+            matches!(incoming(m.into(), "directorbot@example.org", nick, &settings),
+                Some(Update::Line(jid, LineSource::RoomPing, _, _)) if jid.as_str() == room.as_str())
+        };
+        assert!(opens(message("!bping all"), "Me", true));
+        assert!(opens(message("  !BPING   ALL form up"), "Me", true));
+        for body in ["!bping alliance", "try !bping all", "!bping"] {
+            assert!(!opens(message(body), "Me", true));
+        }
+        assert!(!opens(message("!bping all"), "Other", true));
+        assert!(!opens(message("!bping all"), "Me", false));
+        let mut old = message("!bping all");
+        old.payloads
+            .push("<delay xmlns='urn:xmpp:delay'/>".parse().unwrap());
+        assert!(!opens(old, "Me", true));
+        let mut direct = message("!bping all");
+        direct.type_ = MessageType::Chat;
+        assert!(!opens(direct, "Me", true));
+    }
+
     #[test]
     fn only_self_presence_confirms_room_membership() {
         let occupant: FullJid = "fleet@conference.example.org/Pilot".parse().unwrap();

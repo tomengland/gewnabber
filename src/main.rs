@@ -139,7 +139,7 @@ struct App {
     channel_counts: ChannelCounts,
     flash_mentions: bool,
     flash_topics: bool,
-    director: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    popups: std::sync::Arc<network::PopupSettings>,
 }
 
 fn mentioned(text: &str, nick: &str) -> bool {
@@ -386,17 +386,20 @@ impl App {
                 if previous != self.channel_counts && save_preference("channel-counts", self.channel_counts.label()).is_none() {
                     self.notice = "Could not save your channel count preference.".into();
                 }
-                let mut popup = self.director.load(std::sync::atomic::Ordering::Relaxed);
+                let mut popup = self.popups.director.load(std::sync::atomic::Ordering::Relaxed);
+                let mut room_popup = self.popups.room_ping.load(std::sync::atomic::Ordering::Relaxed);
                 for (value, label, key) in [
                     (&mut self.flash_mentions, "Pulse when my name is mentioned", "flash-mentions"),
                     (&mut self.flash_topics, "Pulse when a room topic changes", "flash-topics"),
                     (&mut popup, "Bring directorbot messages to the front", "director-popup"),
+                    (&mut room_popup, "Bring !bping all messages to the front", "room-ping-popup"),
                 ] {
                     if ui.checkbox(value, label).changed() && save_preference(key, &value.to_string()).is_none() {
                         self.notice = "Could not save your alert preference.".into();
                     }
                 }
-                self.director.store(popup, std::sync::atomic::Ordering::Relaxed);
+                self.popups.director.store(popup, std::sync::atomic::Ordering::Relaxed);
+                self.popups.room_ping.store(room_popup, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(unix)]
                 if ui.button("Quit Gewnabber").clicked() {
                     desktop::quit(ctx);
@@ -449,7 +452,8 @@ impl App {
             login.password.clone(),
             login.host.clone(),
             ctx.clone(),
-            self.director.clone(),
+            login.nick.clone(),
+            self.popups.clone(),
         ));
     }
     fn command(&mut self, cmd: Command) -> bool {
@@ -696,7 +700,10 @@ impl App {
                 let bare = jid.to_bare();
                 let room = matches!(
                     source,
-                    LineSource::Room | LineSource::RoomHistory | LineSource::LiveOccupant
+                    LineSource::Room
+                        | LineSource::RoomHistory
+                        | LineSource::LiveOccupant
+                        | LineSource::RoomPing
                 );
                 let private = source == LineSource::Private
                     || (!room
@@ -719,7 +726,7 @@ impl App {
                     if room && source != LineSource::RoomHistory {
                         c.history_since = Some(chrono::Utc::now().timestamp_millis());
                     }
-                    if source == LineSource::LiveOccupant {
+                    if matches!(source, LineSource::LiveOccupant | LineSource::RoomPing) {
                         if sender != self.nick
                             && (mentioned(&text, &self.nick)
                                 || self
@@ -731,7 +738,7 @@ impl App {
                         }
                         c.nicks.insert(sender.clone());
                     }
-                    if source == LineSource::DirectorPing {
+                    if matches!(source, LineSource::DirectorPing | LineSource::RoomPing) {
                         self.selected = Some(i);
                     }
                     let incoming = source != LineSource::RoomHistory
@@ -1418,10 +1425,10 @@ fn main() -> eframe::Result<()> {
                     .unwrap_or_default(),
                 flash_mentions: read_flag("flash-mentions", true),
                 flash_topics: read_flag("flash-topics", true),
-                director: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_flag(
-                    "director-popup",
-                    false,
-                ))),
+                popups: std::sync::Arc::new(network::PopupSettings {
+                    director: read_flag("director-popup", false).into(),
+                    room_ping: read_flag("room-ping-popup", true).into(),
+                }),
                 #[cfg(windows)]
                 notice: if tray::install(cc) {
                     String::new()
@@ -1494,6 +1501,25 @@ fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_ping_selects_the_existing_room() {
+        let mut app = App::default();
+        let room: BareJid = "fleet@conference.example.org".parse().unwrap();
+        let fleet = app.chat(room.clone(), true).unwrap();
+        let other: BareJid = "other@conference.example.org".parse().unwrap();
+        app.selected = app.chat(other, true);
+        app.update_event(Update::Line(
+            room.into(),
+            LineSource::RoomPing,
+            "Scout".into(),
+            "!bping all form up".into(),
+        ));
+        assert_eq!(app.selected, Some(fleet));
+        assert_eq!(app.chats.len(), 2);
+        assert!(app.chats[fleet].nicks.contains("Scout"));
+        assert_eq!(app.chats[fleet].lines.len(), 1);
+    }
 
     #[test]
     fn mentions_count_live_messages_and_topics_ignore_join_state() {
