@@ -21,6 +21,9 @@ const MUTED: Color32 = Color32::from_rgb(86, 99, 118);
 const RAIL: Color32 = Color32::from_rgb(242, 245, 249);
 const INK: Color32 = Color32::from_rgb(29, 38, 53);
 const LIMIT: usize = 32;
+/// How far our clock may differ from the server's when matching a replayed line
+/// against one we received live.
+const REPLAY_SKEW_MS: i64 = 120_000;
 
 struct Chat {
     jid: Jid,
@@ -37,6 +40,7 @@ struct Chat {
     unread: usize,
     history_since: Option<i64>,
     lines: VecDeque<storage::Line>,
+    seen: VecDeque<storage::Seen>,
     text_heights: VecDeque<f32>,
     text_layout: (f32, f32),
     line_bytes: usize,
@@ -508,6 +512,7 @@ impl App {
             text_layout: (0., 0.),
             lines: history.0,
             history_since: history.1,
+            seen: history.2,
         });
         Some(self.chats.len() - 1)
     }
@@ -701,7 +706,7 @@ impl App {
                 let room = matches!(
                     source,
                     LineSource::Room
-                        | LineSource::RoomHistory
+                        | LineSource::RoomHistory(_)
                         | LineSource::LiveOccupant
                         | LineSource::RoomPing
                 );
@@ -723,8 +728,35 @@ impl App {
                 }
                 if let Some(i) = self.chat(jid, room) {
                     let c = &mut self.chats[i];
-                    if room && source != LineSource::RoomHistory {
-                        c.history_since = Some(chrono::Utc::now().timestamp_millis());
+                    let replay = matches!(source, LineSource::RoomHistory(_));
+                    let stamp = match source {
+                        LineSource::RoomHistory(stamp) => stamp,
+                        _ => None,
+                    };
+                    if room {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        let key = storage::fingerprint(&sender, &text);
+                        if let Some(at) = stamp {
+                            // Servers replay history inclusively and on their own clock, so
+                            // a join can resend lines this buffer already holds.
+                            c.history_since = c.history_since.max(Some(at));
+                            if c.seen.iter().any(|&(seen, exact, k)| {
+                                k == key
+                                    && if exact {
+                                        seen == at
+                                    } else {
+                                        (seen - at).abs() <= REPLAY_SKEW_MS
+                                    }
+                            }) {
+                                return;
+                            }
+                        } else if !replay {
+                            c.history_since = Some(now);
+                        }
+                        if c.seen.len() >= storage::BUFFER_LIMIT {
+                            c.seen.pop_front();
+                        }
+                        c.seen.push_back((stamp.unwrap_or(now), stamp.is_some(), key));
                     }
                     if matches!(source, LineSource::LiveOccupant | LineSource::RoomPing) {
                         if sender != self.nick
@@ -741,15 +773,16 @@ impl App {
                     if matches!(source, LineSource::DirectorPing | LineSource::RoomPing) {
                         self.selected = Some(i);
                     }
-                    let incoming = source != LineSource::RoomHistory
+                    let incoming = !replay
                         && !(source == LineSource::LiveOccupant && sender == self.nick);
                     c.append(Some(sender), text);
                     if let Some(store) = &self.storage
                         && store.policy.logs(room)
-                        && let Err(err) = store.append(
+                        && let Err(err) = store.append_stamped(
                             &self.account,
                             &log_key(&c.jid, room),
                             c.lines.back().unwrap(),
+                            stamp,
                         )
                     {
                         self.notice = format!("Could not write channel log: {err}");
@@ -1563,7 +1596,7 @@ mod tests {
         let room = address("fleet", "conference.example.org").unwrap();
         let i = app.chat(room.clone(), true).unwrap();
         for (source, sender, text) in [
-            (LineSource::RoomHistory, "Other", "Pilot?"),
+            (LineSource::RoomHistory(None), "Other", "Pilot?"),
             (LineSource::LiveOccupant, "Pilot", "my echo"),
             (LineSource::LiveOccupant, "Other", "evening"),
             (LineSource::LiveOccupant, "Other", "@Pilot"),
@@ -1988,6 +2021,43 @@ mod tests {
         );
         assert!(address("", "goonfleet.com").is_none());
         assert!(address("pilot@goonfleet.com/resource", "goonfleet.com").is_none());
+    }
+
+    #[test]
+    fn replayed_room_history_is_not_appended_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App {
+            account: "pilot@example.org".into(),
+            storage: Some(storage::Storage::open(root.path()).unwrap()),
+            ..Default::default()
+        };
+        let jid = address("fleet", "conference.example.org").unwrap();
+        let i = app.chat(jid.clone(), true).unwrap();
+        let line = |source, body: &str| {
+            Update::Line(jid.clone().into(), source, "Other".into(), body.into())
+        };
+        let old = |at| LineSource::RoomHistory(Some(at));
+        // The same history arrives again on every rejoin of a quiet room.
+        for _ in 0..3 {
+            app.update_event(line(old(1_000), "form up"));
+            app.update_event(line(old(2_000), "form up"));
+        }
+        assert_eq!(app.chats[i].lines.len(), 2);
+        assert_eq!(app.chats[i].history_since, Some(2_000));
+        // A line received live comes back as history when clocks disagree.
+        let now = chrono::Utc::now().timestamp_millis();
+        app.update_event(line(LineSource::LiveOccupant, "undock"));
+        app.update_event(line(old(now + 3_000), "undock"));
+        assert_eq!(app.chats[i].lines.len(), 3);
+        app.update_event(line(old(now + 10 * REPLAY_SKEW_MS), "undock"));
+        assert_eq!(app.chats[i].lines.len(), 4);
+        // Stamps survive a restart, so the archive is not doubled either.
+        app.chats.clear();
+        let i = app.chat(jid.clone(), true).unwrap();
+        assert_eq!(app.chats[i].lines.len(), 4);
+        app.update_event(line(old(2_000), "form up"));
+        app.update_event(line(old(now + 10 * REPLAY_SKEW_MS), "undock"));
+        assert_eq!(app.chats[i].lines.len(), 4);
     }
 
     #[test]

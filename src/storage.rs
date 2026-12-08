@@ -10,6 +10,18 @@ pub type Line = (String, Option<String>, String);
 pub const BUFFER_LIMIT: usize = 200;
 pub const BUFFER_BYTES: usize = 64 * 1024;
 
+/// Identity of a room line for replay detection: when it was said, whether that
+/// time is the server's delay stamp (exact) or our local receive clock, and a
+/// hash of sender and body.
+pub type Seen = (i64, bool, u64);
+
+pub fn fingerprint(sender: &str, body: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (sender, body).hash(&mut hasher);
+    hasher.finish()
+}
+
 pub fn line_bytes(line: &Line) -> usize {
     line.0.capacity()
         + line.1.as_ref().map_or(0, String::capacity)
@@ -293,9 +305,17 @@ impl Storage {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;
             CREATE TABLE IF NOT EXISTS messages(
             id INTEGER PRIMARY KEY, account TEXT NOT NULL, room TEXT NOT NULL,
-            received INTEGER NOT NULL, clock TEXT NOT NULL, sender TEXT, body TEXT NOT NULL);
+            received INTEGER NOT NULL, clock TEXT NOT NULL, sender TEXT, body TEXT NOT NULL, stamp INTEGER);
             CREATE INDEX IF NOT EXISTS channel_tail ON messages(account, room, id);",
         )?;
+        let stamped: i64 = db.query_row(
+            "SELECT count(*) FROM pragma_table_info('messages') WHERE name='stamp'",
+            [],
+            |r| r.get(0),
+        )?;
+        if stamped == 0 {
+            db.execute_batch("ALTER TABLE messages ADD COLUMN stamp INTEGER")?;
+        }
         Ok(db)
     }
 
@@ -353,6 +373,18 @@ impl Storage {
     }
 
     pub fn append(&self, account: &str, room: &str, line: &Line) -> Result<()> {
+        self.append_stamped(account, room, line, None)
+    }
+
+    /// `stamp` is the server's delay stamp for replayed room history, kept so a
+    /// later replay of the same line can be recognised after a restart.
+    pub fn append_stamped(
+        &self,
+        account: &str,
+        room: &str,
+        line: &Line,
+        stamp: Option<i64>,
+    ) -> Result<()> {
         if self.policy.retention == Retention::Off {
             return Ok(());
         }
@@ -361,8 +393,8 @@ impl Storage {
             .as_ref()
             .ok_or("Log folder unavailable. Check Settings.")?
             .unchecked_transaction()?;
-        tx.execute("INSERT INTO messages(account,room,received,clock,sender,body) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![account, room, chrono::Utc::now().timestamp_millis(), line.0, line.1, line.2])?;
+        tx.execute("INSERT INTO messages(account,room,received,clock,sender,body,stamp) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![account, room, chrono::Utc::now().timestamp_millis(), line.0, line.1, line.2, stamp])?;
         if let Some(limit) = self.policy.retention.count() {
             tx.execute("DELETE FROM messages WHERE account=?1 AND room=?2 AND id <= (
                 SELECT id FROM messages WHERE account=?1 AND room=?2 ORDER BY id DESC LIMIT 1 OFFSET ?3)",
@@ -372,7 +404,11 @@ impl Storage {
         Ok(())
     }
 
-    pub fn tail(&self, account: &str, room: &str) -> Result<(VecDeque<Line>, Option<i64>)> {
+    pub fn tail(
+        &self,
+        account: &str,
+        room: &str,
+    ) -> Result<(VecDeque<Line>, Option<i64>, VecDeque<Seen>)> {
         if self.policy.retention == Retention::Off {
             return Ok(Default::default());
         }
@@ -381,22 +417,30 @@ impl Storage {
             .as_ref()
             .ok_or("Log folder unavailable. Check Settings.")?
             .prepare(
-                "SELECT received,clock,sender,body FROM messages
+                "SELECT received,clock,sender,body,stamp FROM messages
             WHERE account=?1 AND room=?2 ORDER BY id DESC LIMIT ?3",
             )?;
         let mut rows = q.query(params![account, room, BUFFER_LIMIT as i64])?;
         let mut lines = VecDeque::new();
         let mut newest = None;
+        let mut seen = VecDeque::new();
         let mut used = 0;
         while let Some(row) = rows.next()? {
-            let line = (row.get(1)?, row.get(2)?, row.get(3)?);
+            let line: Line = (row.get(1)?, row.get(2)?, row.get(3)?);
             used += line_bytes(&line);
             if used > BUFFER_BYTES {
                 break;
             }
-            newest.get_or_insert(row.get(0)?);
+            let received: i64 = row.get(0)?;
+            let stamp: Option<i64> = row.get(4)?;
+            newest.get_or_insert(received);
+            seen.push_front((
+                stamp.unwrap_or(received),
+                stamp.is_some(),
+                fingerprint(line.1.as_deref().unwrap_or(""), &line.2),
+            ));
             lines.push_front(line);
         }
-        Ok((lines, newest))
+        Ok((lines, newest, seen))
     }
 }

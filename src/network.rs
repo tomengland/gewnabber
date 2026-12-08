@@ -30,7 +30,8 @@ pub enum LineSource {
     Private,
     Room,
     LiveOccupant,
-    RoomHistory,
+    /// Replayed on join; carries the server's delay stamp in milliseconds.
+    RoomHistory(Option<i64>),
 }
 
 #[derive(Default)]
@@ -335,6 +336,14 @@ fn delayed(m: &Message) -> bool {
         .any(|el| el.is("delay", "urn:xmpp:delay") || el.is("x", "jabber:x:delay"))
 }
 
+fn delay_stamp(m: &Message) -> Option<i64> {
+    m.payloads
+        .iter()
+        .filter(|el| el.is("delay", "urn:xmpp:delay"))
+        .find_map(|el| chrono::DateTime::parse_from_rfc3339(el.attr("stamp")?).ok())
+        .map(|at| at.timestamp_millis())
+}
+
 fn interpret(stanza: Stanza) -> Option<Update> {
     match stanza {
         Stanza::Iq(Iq::Result {
@@ -388,7 +397,7 @@ fn interpret(stanza: Stanza) -> Option<Update> {
                 } else if !room {
                     LineSource::Direct
                 } else if delayed(&m) {
-                    LineSource::RoomHistory
+                    LineSource::RoomHistory(delay_stamp(&m))
                 } else if from.resource().is_some() {
                     LineSource::LiveOccupant
                 } else {
