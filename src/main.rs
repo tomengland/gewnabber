@@ -756,7 +756,8 @@ impl App {
                         if c.seen.len() >= storage::BUFFER_LIMIT {
                             c.seen.pop_front();
                         }
-                        c.seen.push_back((stamp.unwrap_or(now), stamp.is_some(), key));
+                        c.seen
+                            .push_back((stamp.unwrap_or(now), stamp.is_some(), key));
                     }
                     if matches!(source, LineSource::LiveOccupant | LineSource::RoomPing) {
                         if sender != self.nick
@@ -773,8 +774,8 @@ impl App {
                     if matches!(source, LineSource::DirectorPing | LineSource::RoomPing) {
                         self.selected = Some(i);
                     }
-                    let incoming = !replay
-                        && !(source == LineSource::LiveOccupant && sender == self.nick);
+                    let incoming =
+                        !replay && !(source == LineSource::LiveOccupant && sender == self.nick);
                     c.append(Some(sender), text);
                     if let Some(store) = &self.storage
                         && store.policy.logs(room)
